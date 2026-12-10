@@ -58,7 +58,7 @@ pub const TELEGRAM_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(30);
 // ---------------------------------------------------------------------------
 
 /// TTL for Lark event deduplication cache.
-pub const LARK_EVENT_DEDUP_TTL: Duration = Duration::from_secs(5 * 60);
+pub const LARK_EVENT_DEDUP_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 // ---------------------------------------------------------------------------
 // Slack
@@ -179,8 +179,8 @@ mod tests {
     }
 
     #[test]
-    fn lark_event_dedup_ttl_is_five_minutes() {
-        assert_eq!(LARK_EVENT_DEDUP_TTL, Duration::from_secs(300));
+    fn lark_event_dedup_ttl_is_one_day() {
+        assert_eq!(LARK_EVENT_DEDUP_TTL, Duration::from_secs(86400));
     }
 
     #[test]

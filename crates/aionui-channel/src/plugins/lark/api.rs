@@ -9,8 +9,8 @@ use crate::error::ChannelError;
 
 use super::types::{
     BotInfoData, BotInfoResponse, GenericResponse, SendCardRequest, SendMessageData, SendMessageResponse,
-    TenantAccessTokenRequest, TenantAccessTokenResponse, UpdateCardRequest, WsEndpointData, WsEndpointRequest,
-    WsEndpointResponse,
+    TenantAccessTokenRequest, TenantAccessTokenResponse, UpdateCardRequest, UploadFileResponse, UploadImageResponse,
+    WsEndpointData, WsEndpointRequest, WsEndpointResponse,
 };
 
 const LARK_OPEN_API_BASE: &str = "https://open.feishu.cn/open-apis";
@@ -52,6 +52,11 @@ impl LarkApi {
             app_secret: app_secret.to_string(),
             token_cache: Arc::new(RwLock::new(None)),
         }
+    }
+
+    /// The Lark application id, used to build console links.
+    pub fn app_id(&self) -> &str {
+        &self.app_id
     }
 
     /// Get a valid tenant access token, refreshing if needed.
@@ -256,11 +261,277 @@ impl LarkApi {
 
         Ok(())
     }
+
+    /// Download a resource carried by an inbound message.
+    ///
+    /// `resource_type` is `image` for image messages and `file` for file,
+    /// audio and video messages (Lark's `im/v1/messages/{id}/resources` API).
+    pub async fn download_message_resource(
+        &self,
+        message_id: &str,
+        file_key: &str,
+        resource_type: &str,
+    ) -> Result<Vec<u8>, ChannelError> {
+        let token = self.get_token().await?;
+        let url = format!("{LARK_OPEN_API_BASE}/im/v1/messages/{message_id}/resources/{file_key}");
+
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("type", resource_type)])
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark resource request failed: {e}")))?;
+
+        let status = resp.status();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| ChannelError::PlatformApi(format!("Lark resource read failed: {e}")))?;
+
+        if !status.is_success() {
+            return Err(ChannelError::PlatformApi(describe_resource_error(status, &bytes)));
+        }
+
+        Ok(bytes.to_vec())
+    }
+
+    /// Upload an image and return its `image_key`.
+    pub async fn upload_image(&self, file_name: &str, data: Vec<u8>) -> Result<String, ChannelError> {
+        let token = self.get_token().await?;
+        let url = format!("{LARK_OPEN_API_BASE}/im/v1/images");
+
+        let part = reqwest::multipart::Part::bytes(data)
+            .file_name(file_name.to_owned())
+            .mime_str("application/octet-stream")
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark image part failed: {e}")))?;
+        let form = reqwest::multipart::Form::new()
+            .text("image_type", "message")
+            .part("image", part);
+
+        let resp: UploadImageResponse = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark image upload failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark image upload parse failed: {e}")))?;
+
+        if resp.code != 0 {
+            return Err(ChannelError::MessageSendFailed(format!(
+                "Lark image upload error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        resp.data
+            .map(|d| d.image_key)
+            .ok_or_else(|| ChannelError::MessageSendFailed("Lark image upload returned no key".into()))
+    }
+
+    /// Upload a file and return its `file_key`.
+    ///
+    /// `file_type` must be one of `opus`/`mp4`/`pdf`/`doc`/`xls`/`ppt`/`stream`.
+    pub async fn upload_file(&self, file_name: &str, file_type: &str, data: Vec<u8>) -> Result<String, ChannelError> {
+        let token = self.get_token().await?;
+        let url = format!("{LARK_OPEN_API_BASE}/im/v1/files");
+
+        let part = reqwest::multipart::Part::bytes(data)
+            .file_name(file_name.to_owned())
+            .mime_str("application/octet-stream")
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark file part failed: {e}")))?;
+        let form = reqwest::multipart::Form::new()
+            .text("file_type", file_type.to_owned())
+            .text("file_name", file_name.to_owned())
+            .part("file", part);
+
+        let resp: UploadFileResponse = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark file upload failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark file upload parse failed: {e}")))?;
+
+        if resp.code != 0 {
+            return Err(ChannelError::MessageSendFailed(format!(
+                "Lark file upload error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        resp.data
+            .map(|d| d.file_key)
+            .ok_or_else(|| ChannelError::MessageSendFailed("Lark file upload returned no key".into()))
+    }
+
+    /// Send a raw message (`msg_type` + JSON `content`) to a chat.
+    pub async fn send_raw_message(
+        &self,
+        chat_id: &str,
+        msg_type: &str,
+        content: serde_json::Value,
+    ) -> Result<SendMessageData, ChannelError> {
+        let token = self.get_token().await?;
+        let url = format!("{LARK_OPEN_API_BASE}/im/v1/messages?receive_id_type=chat_id");
+
+        let body = SendCardRequest {
+            receive_id: chat_id.to_string(),
+            msg_type: msg_type.to_string(),
+            content: content.to_string(),
+        };
+
+        let resp: SendMessageResponse = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark send message failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| ChannelError::MessageSendFailed(format!("Lark send message parse failed: {e}")))?;
+
+        if resp.code != 0 {
+            return Err(ChannelError::MessageSendFailed(format!(
+                "Lark send message error (code={}): {}",
+                resp.code, resp.msg
+            )));
+        }
+        resp.data
+            .ok_or_else(|| ChannelError::MessageSendFailed("Lark send message returned no data".into()))
+    }
+}
+
+/// Lark's error code for "the app has not been granted the required scope".
+pub(crate) const LARK_SCOPE_DENIED_CODE: i64 = 99991672;
+
+/// Format a failed resource download, keeping Lark's error code and message.
+///
+/// The code is what separates "the app lacks a permission scope" from a
+/// transient failure, and the two need very different replies: re-sending the
+/// file cannot fix a missing scope.
+fn describe_resource_error(status: reqwest::StatusCode, body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let code = parsed.get("code").and_then(serde_json::Value::as_i64);
+    let msg = parsed
+        .get("msg")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(text.as_ref());
+    let msg: String = msg.chars().take(1000).collect();
+    match code {
+        Some(code) => format!("Lark resource download failed (http={status}, code={code}): {msg}"),
+        None => format!("Lark resource download failed (http={status}): {msg}"),
+    }
+}
+
+/// Whether a Lark API error means the app is missing a permission scope.
+pub(crate) fn is_scope_denied(error: &str) -> bool {
+    error.contains(&format!("code={LARK_SCOPE_DENIED_CODE}"))
+}
+
+/// Extract the console link Lark prints with a scope-denied error.
+///
+/// The API answers with a ready-made 申请并开通任一权限 link, which beats a
+/// hand-built one: it carries the exact scope list Lark wants.
+pub(crate) fn grant_url(error: &str) -> Option<String> {
+    const PREFIX: &str = "https://open.feishu.cn/app/";
+    let start = error.find(PREFIX)?;
+    let rest = &error[start..];
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let url = rest[..end].trim_end_matches(|c: char| {
+        !c.is_ascii_alphanumeric() && !matches!(c, '/' | ':' | '?' | '=' | '&' | '.' | ',' | '_' | '-')
+    });
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// Extract the scope names Lark lists as required in an "Access denied" error.
+///
+/// Lark answers with `One of the following scopes is required: [a, b, c]` and
+/// repeats the same list in Chinese, so the last bracketed group holds the
+/// scope names.
+pub(crate) fn required_scopes(error: &str) -> Vec<String> {
+    let Some(open) = error.rfind('[') else {
+        return Vec::new();
+    };
+    let Some(close) = error[open..].find(']').map(|offset| open + offset) else {
+        return Vec::new();
+    };
+    error[open + 1..close]
+        .split(',')
+        .map(|scope| {
+            scope
+                .trim()
+                .trim_matches(|c| c == '[' || c == ']' || c == '\'')
+                .to_owned()
+        })
+        .filter(|scope| {
+            !scope.is_empty()
+                && scope
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == ':' || c == '_' || c == '-' || c == '.')
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- resource download errors -------------------------------------------
+
+    #[test]
+    fn resource_error_keeps_code_and_message() {
+        let body = br#"{"code":99991672,"msg":"Access denied."}"#;
+        let error = describe_resource_error(reqwest::StatusCode::BAD_REQUEST, body);
+        assert!(error.contains("code=99991672"));
+        assert!(error.contains("Access denied."));
+        assert!(is_scope_denied(&error));
+    }
+
+    #[test]
+    fn resource_error_without_json_body() {
+        let error = describe_resource_error(reqwest::StatusCode::INTERNAL_SERVER_ERROR, b"boom");
+        assert!(!is_scope_denied(&error));
+        assert!(error.contains("boom"));
+    }
+
+    #[test]
+    fn required_scopes_read_the_scope_list() {
+        let error = "Lark resource download failed (http=400 Bad Request, code=99991672): Access denied. One of the following scopes is required: [im:message.history:readonly, im:message:readonly, im:message].应用尚未开通所需的应用身份权限：[im:message.history:readonly, im:message:readonly, im:message]";
+        assert_eq!(
+            required_scopes(error),
+            vec![
+                "im:message.history:readonly".to_owned(),
+                "im:message:readonly".to_owned(),
+                "im:message".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn required_scopes_absent_yields_nothing() {
+        assert!(required_scopes("Lark resource download failed (http=500): boom").is_empty());
+    }
+
+    #[test]
+    fn grant_url_is_taken_from_the_error() {
+        let error = "code=99991672): 应用尚未开通所需的应用身份权限：[im:message]，点击链接申请并开通任一权限即可：https://open.feishu.cn/app/cli_aae2db787e799bd3/auth?q=im:message";
+        assert_eq!(
+            grant_url(error).as_deref(),
+            Some("https://open.feishu.cn/app/cli_aae2db787e799bd3/auth?q=im:message")
+        );
+        assert!(grant_url("no link here").is_none());
+    }
 
     #[test]
     fn api_stores_credentials() {

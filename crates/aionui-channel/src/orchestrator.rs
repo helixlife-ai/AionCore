@@ -92,17 +92,16 @@ impl ChannelOrchestrator {
                     conversation_id,
                 }) => {
                     let files = incoming_attachment_refs(&msg);
-                    if platform == crate::types::PluginType::Lark
-                        && msg
-                            .content
-                            .attachments
-                            .as_ref()
-                            .is_some_and(|items| files.len() < items.len())
-                    {
-                        let response = ChannelMessageService::build_final_message("附件下载失败，请重新发送文件。");
-                        let _ = sender
-                            .send_message(&owner_user_id, &plugin_id, &chat_id, response)
-                            .await;
+                    // An attachment that never downloaded leaves nothing to
+                    // answer: the platform plugin already told the user why
+                    // it is missing, and an empty prompt only burns a turn.
+                    let expects_attachment = msg
+                        .content
+                        .attachments
+                        .as_ref()
+                        .is_some_and(|items| items.iter().any(|a| a.file_id.is_some()));
+                    if expects_attachment && files.is_empty() && text.trim().is_empty() {
+                        info!(chat_id = %chat_id, "skipping dispatch: no text and no downloaded attachment");
                         return;
                     }
                     handle_dispatched(
