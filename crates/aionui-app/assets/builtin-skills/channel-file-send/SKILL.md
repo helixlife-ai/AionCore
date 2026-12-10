@@ -1,15 +1,16 @@
 ---
-name: weixin-file-send
+name: channel-file-send
 description: |
-  Use when the user wants a local file or image sent back, such as "send me the file"
-  or "发给我".
+  Use when the user wants a local file or image delivered back to the chat,
+  such as "send me the file" or "发给我".
 ---
 
-# Weixin File Send
+# Channel File Send
 
 Use this skill when:
 
-- The user asks you to send a file or image back, for example:
+- The user is chatting through a messaging channel (WeChat, Lark/Feishu, …)
+  and asks you to send a file or image back, for example:
   - "send me the file"
   - "send the image over"
   - "pass the file to me"

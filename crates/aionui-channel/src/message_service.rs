@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use aionui_ai_agent::{AgentStreamEvent, IWorkerTaskManager};
-use aionui_api_types::{AssistantConversationRequest, CreateConversationRequest, SendMessageRequest};
+use aionui_api_types::{AssistantConversationRequest, ChatFileRef, CreateConversationRequest, SendMessageRequest};
 use aionui_common::{AgentType, ConversationSource};
 use aionui_conversation::ConversationService;
 use aionui_db::models::AssistantSessionRow;
@@ -11,9 +11,13 @@ use tracing::{debug, info, warn};
 use crate::channel_settings::{ChannelSettingsService, resolved_model_to_provider};
 use crate::constants::{STREAM_THROTTLE_INTERVAL, TOOL_CONFIRM_TIMEOUT};
 use crate::error::ChannelError;
-use crate::types::{ActionButton, OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
+use crate::types::{OutgoingMessageType, PluginType, UnifiedOutgoingMessage};
 
 const DEPRECATED_AGENT_TYPE_MESSAGE: &str = "This agent type is no longer supported for new conversations.";
+
+/// Builtin opt-in skill that teaches the agent to emit the
+/// `[AIONUI_CHANNEL_SEND]` protocol block for outbound media.
+const CHANNEL_FILE_SEND_SKILL: &str = "channel-file-send";
 
 /// Bridges channel messages to the conversation + AI agent layer.
 ///
@@ -56,6 +60,7 @@ impl ChannelMessageService {
         owner_user_id: &str,
         session: &AssistantSessionRow,
         text: &str,
+        files: Vec<ChatFileRef>,
         platform: PluginType,
     ) -> Result<SendResult, ChannelError> {
         // Ensure conversation exists
@@ -67,13 +72,45 @@ impl ChannelMessageService {
             }
         };
 
+        if platform == PluginType::Weixin
+            && files.is_empty()
+            && !text.trim().is_empty()
+            && let Some(agent) = self.task_manager.get_task(&conversation_id)
+            && let Some(ask) = agent.get_confirmations().into_iter().find(|c| c.questions.is_some())
+        {
+            let questions = ask.questions.as_ref().and_then(|value| value.as_array());
+            let question = questions
+                .filter(|items| items.len() == 1)
+                .and_then(|items| items[0]["question"].as_str())
+                .ok_or_else(|| ChannelError::MessageSendFailed("请在 Studio 中提交这一组问题，再继续对话。".into()))?;
+            self.conversation_svc
+                .answer_ask(
+                    owner_user_id,
+                    &conversation_id,
+                    &ask.call_id,
+                    Some(vec![aionui_api_types::AskQuestionAnswer {
+                        question: question.to_owned(),
+                        labels: vec![text.trim().to_owned()],
+                    }]),
+                    &self.task_manager,
+                )
+                .await
+                .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
+            // The original turn already owns the stream relay.
+            return Ok(SendResult {
+                conversation_id,
+                workspace: None,
+                stream_rx: None,
+            });
+        }
+
         // Send message through ConversationService. `msg_id` is now
         // server-generated inside the service; channel plugins that need to
         // correlate the user message back to the conversation should use
         // `conversation_id` + stream events instead of a client-provided id.
         let req = SendMessageRequest {
             content: text.to_owned(),
-            files: vec![],
+            files,
             // Channel traffic has no `@@` picker, so never any session refs.
             sessions: vec![],
             inject_skills: vec![],
@@ -105,6 +142,23 @@ impl ChannelMessageService {
             .await
             .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
 
+        // Resolve the conversation workspace so the relay can anchor
+        // `[AIONUI_CHANNEL_SEND]` relative paths written by the agent.
+        let workspace = self
+            .conversation_svc
+            .get(user_id, &conversation_id)
+            .await
+            .ok()
+            .and_then(|conversation| {
+                conversation
+                    .extra
+                    .get("workspace")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+            });
+
         info!(
             conversation_id = %conversation_id,
             session_id = %session.id,
@@ -114,6 +168,7 @@ impl ChannelMessageService {
 
         Ok(SendResult {
             conversation_id,
+            workspace,
             stream_rx: Some(stream_rx),
         })
     }
@@ -273,30 +328,20 @@ impl ChannelMessageService {
         }
     }
 
-    /// Builds the final message after streaming completes, including
-    /// action buttons for the user.
+    /// Builds the final message after streaming completes.
+    ///
+    /// The trailing `Regenerate / Continue / New Session` button row is gone:
+    /// `chat.regenerate` / `chat.continue` have no real handler (they only
+    /// returned a placeholder toast), so every tap errored. Platforms still use
+    /// `buttons.is_some()` — DingTalk, for one — to tell a final reply from a
+    /// streaming update, so the field stays present and empty rather than
+    /// `None`; every plugin already renders an empty row as "no buttons".
     pub fn build_final_message(text: &str) -> UnifiedOutgoingMessage {
         UnifiedOutgoingMessage {
             message_type: OutgoingMessageType::Buttons,
             text: Some(text.to_owned()),
             parse_mode: None,
-            buttons: Some(vec![vec![
-                ActionButton {
-                    label: "\u{1f504} Regenerate".into(),
-                    action: "chat.regenerate".into(),
-                    params: None,
-                },
-                ActionButton {
-                    label: "\u{25b6}\u{fe0f} Continue".into(),
-                    action: "chat.continue".into(),
-                    params: None,
-                },
-                ActionButton {
-                    label: "\u{2795} New Session".into(),
-                    action: "session.new".into(),
-                    params: None,
-                },
-            ]]),
+            buttons: Some(vec![]),
             keyboard: None,
             image_url: None,
             file_url: None,
@@ -338,9 +383,17 @@ impl ChannelMessageService {
     ///
     /// Sets `session_mode` to `"yolo"` so the agent auto-approves tool calls —
     /// channel users have no interactive UI for confirmations.
+    ///
+    /// Also seeds `preset_enabled_skills` with the opt-in `channel-file-send`
+    /// skill: it lives at the top level of the builtin corpus (not under
+    /// `auto-inject/`), so `ConversationService::create`'s initial-skills
+    /// snapshot only includes it when the conversation asks for it by name.
+    /// Without it the agent never learns the `[AIONUI_CHANNEL_SEND]` protocol
+    /// and outbound files are never delivered.
     pub fn build_channel_extra(backend: Option<&str>) -> serde_json::Value {
         let mut extra = serde_json::json!({
             "session_mode": "yolo",
+            "preset_enabled_skills": [CHANNEL_FILE_SEND_SKILL],
         });
         if let Some(b) = backend {
             extra["backend"] = serde_json::Value::String(b.to_owned());
@@ -353,6 +406,9 @@ impl ChannelMessageService {
 #[derive(Debug)]
 pub struct SendResult {
     pub conversation_id: String,
+    /// Absolute workspace of the backing conversation, when known. Used by the
+    /// relay to resolve relative `[AIONUI_CHANNEL_SEND]` paths.
+    pub workspace: Option<String>,
     /// Agent event stream for the ChannelStreamRelay.
     /// `None` when the agent task could not be found after sending
     /// (should not happen in normal flow).
@@ -599,13 +655,13 @@ mod tests {
     // ── build_final_message ────────────────────────────────────────────
 
     #[test]
-    fn final_message_has_buttons() {
+    fn final_message_has_no_action_buttons() {
         let msg = ChannelMessageService::build_final_message("Response text");
         assert_eq!(msg.message_type, OutgoingMessageType::Buttons);
         assert_eq!(msg.text.as_deref(), Some("Response text"));
-        let buttons = msg.buttons.unwrap();
-        assert!(!buttons.is_empty());
-        assert!(buttons[0].len() >= 2);
+        // Present but empty: the field doubles as the "final message" signal.
+        let buttons = msg.buttons.expect("final message keeps the button field");
+        assert!(buttons.is_empty(), "final reply must not carry action buttons");
     }
 
     // ── build_streaming_message ────────────────────────────────────────
@@ -643,6 +699,21 @@ mod tests {
         let extra = ChannelMessageService::build_channel_extra(None);
         assert_eq!(extra["session_mode"], "yolo");
         assert!(extra.get("backend").is_none());
+    }
+
+    #[test]
+    fn channel_extra_enables_the_file_send_skill() {
+        // Outbound media only works when the agent learns the
+        // `[AIONUI_CHANNEL_SEND]` protocol from this opt-in skill, so the
+        // conversation must ask for it by name.
+        let extra = ChannelMessageService::build_channel_extra(None);
+        assert_eq!(extra["preset_enabled_skills"], serde_json::json!(["channel-file-send"]));
+    }
+
+    #[test]
+    fn channel_extra_keeps_file_send_skill_with_backend() {
+        let extra = ChannelMessageService::build_channel_extra(Some("claude"));
+        assert_eq!(extra["preset_enabled_skills"], serde_json::json!(["channel-file-send"]));
     }
 
     #[test]

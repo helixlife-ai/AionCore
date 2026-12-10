@@ -91,6 +91,20 @@ impl ChannelOrchestrator {
                     session_id,
                     conversation_id,
                 }) => {
+                    let files = incoming_attachment_refs(&msg);
+                    if platform == crate::types::PluginType::Lark
+                        && msg
+                            .content
+                            .attachments
+                            .as_ref()
+                            .is_some_and(|items| files.len() < items.len())
+                    {
+                        let response = ChannelMessageService::build_final_message("附件下载失败，请重新发送文件。");
+                        let _ = sender
+                            .send_message(&owner_user_id, &plugin_id, &chat_id, response)
+                            .await;
+                        return;
+                    }
                     handle_dispatched(
                         &msg_svc,
                         &session_mgr,
@@ -99,6 +113,7 @@ impl ChannelOrchestrator {
                         &session_id,
                         conversation_id.as_deref(),
                         &text,
+                        files,
                         platform,
                         &plugin_id,
                         &chat_id,
@@ -162,6 +177,7 @@ async fn handle_dispatched(
     session_id: &str,
     conversation_id: Option<&str>,
     text: &str,
+    files: Vec<aionui_api_types::ChatFileRef>,
     platform: crate::types::PluginType,
     plugin_id: &str,
     chat_id: &str,
@@ -178,7 +194,10 @@ async fn handle_dispatched(
         }
     };
 
-    let send_result = match msg_svc.send_to_agent(owner_user_id, &session, text, platform).await {
+    let send_result = match msg_svc
+        .send_to_agent(owner_user_id, &session, text, files, platform)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "failed to send to agent");
@@ -217,6 +236,7 @@ async fn handle_dispatched(
             plugin_id: plugin_id.to_owned(),
             chat_id: chat_id.to_owned(),
             throttle_ms: throttle_ms_for_platform(platform),
+            workspace: send_result.workspace.clone(),
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
         tokio::spawn(relay.run(rx));
@@ -234,4 +254,22 @@ fn handle_confirm(call_id: &str, value: &str) {
     // so this path is rarely hit. When needed, we can add a
     // call_id→conversation_id lookup via IWorkerTaskManager.
     info!(call_id = %call_id, value = %value, "forwarding tool confirmation");
+}
+
+/// Turn an incoming message's downloaded attachments into chat file refs.
+///
+/// Plugins that receive media (Lark, WeChat) download it to a local path and
+/// put that path in `UnifiedAttachment.url`; `Local` is the right ref for a
+/// path the backend itself produced and trusts.
+fn incoming_attachment_refs(msg: &UnifiedIncomingMessage) -> Vec<aionui_api_types::ChatFileRef> {
+    msg.content
+        .attachments
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|attachment| attachment.url.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| aionui_api_types::ChatFileRef::Local { path: path.to_owned() })
+        .collect()
 }

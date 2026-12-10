@@ -1435,7 +1435,7 @@ mod tests {
         };
 
         let first = message_service
-            .send_to_agent("system_default_user", &session, "hello", PluginType::Weixin)
+            .send_to_agent("system_default_user", &session, "hello", vec![], PluginType::Weixin)
             .await
             .unwrap();
 
@@ -1466,7 +1466,13 @@ mod tests {
             ..session
         };
         let second = message_service
-            .send_to_agent("system_default_user", &second_session, "again", PluginType::Weixin)
+            .send_to_agent(
+                "system_default_user",
+                &second_session,
+                "again",
+                vec![],
+                PluginType::Weixin,
+            )
             .await
             .unwrap();
         assert_eq!(second.conversation_id, first.conversation_id);
