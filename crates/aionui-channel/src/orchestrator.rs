@@ -154,14 +154,18 @@ async fn send_action_response(
 
         match response.behavior {
             ActionBehavior::Edit => {
-                if let Some(ref edit_id) = response.edit_message_id {
-                    let _ = sender
+                if let Some(ref edit_id) = response.edit_message_id
+                    && let Err(e) = sender
                         .edit_message(owner_user_id, plugin_id, chat_id, edit_id, outgoing)
-                        .await;
+                        .await
+                {
+                    warn!(error = %e, "failed to edit the action response");
                 }
             }
             _ => {
-                let _ = sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await;
+                if let Err(e) = sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await {
+                    warn!(error = %e, "failed to send the action response");
+                }
             }
         }
     }
@@ -213,7 +217,9 @@ async fn handle_dispatched(
                 reply_to_message_id: None,
                 silent: None,
             };
-            let _ = sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await;
+            if let Err(send_err) = sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await {
+                warn!(error = %send_err, "failed to send the processing error notice");
+            }
             return;
         }
     };

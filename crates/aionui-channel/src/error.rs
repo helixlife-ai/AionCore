@@ -46,11 +46,29 @@ pub enum ChannelError {
     #[error("Message send failed: {0}")]
     MessageSendFailed(String),
 
+    /// The peer session cannot accept bot-initiated messages yet.
+    ///
+    /// Retrying immediately escalates the platform-side send penalty, so the
+    /// caller has to queue the message and retry it once the peer talks to
+    /// the bot again.
+    #[error("{0}")]
+    PeerSessionNotReady(String),
+
     #[error("{0}")]
     Database(#[from] aionui_db::DbError),
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl ChannelError {
+    /// Whether the failure means "the peer session is not ready yet".
+    ///
+    /// Such a failure is terminal for the current attempt: retrying right
+    /// away makes the platform throttle the account harder.
+    pub fn is_peer_session_not_ready(&self) -> bool {
+        matches!(self, ChannelError::PeerSessionNotReady(_))
+    }
 }
 
 #[cfg(test)]
@@ -71,5 +89,12 @@ mod tests {
             ChannelError::InvalidConfig("bad".into()).to_string(),
             "Invalid plugin configuration: bad"
         );
+    }
+
+    #[test]
+    fn peer_session_not_ready_is_detectable() {
+        let err = ChannelError::PeerSessionNotReady("not ready".into());
+        assert!(err.is_peer_session_not_ready());
+        assert!(!ChannelError::MessageSendFailed("boom".into()).is_peer_session_not_ready());
     }
 }

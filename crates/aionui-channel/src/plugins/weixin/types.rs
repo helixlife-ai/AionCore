@@ -10,6 +10,14 @@ pub(crate) const ITEM_TYPE_IMAGE: i32 = 2;
 pub(crate) const ITEM_TYPE_VOICE: i32 = 3;
 #[allow(dead_code)]
 pub(crate) const ITEM_TYPE_FILE: i32 = 4;
+/// Video item type.
+#[allow(dead_code)]
+pub(crate) const ITEM_TYPE_VIDEO: i32 = 5;
+
+/// `upload media_type` values for the iLink getuploadurl endpoint.
+pub(crate) const UPLOAD_MEDIA_TYPE_IMAGE: i32 = 1;
+pub(crate) const UPLOAD_MEDIA_TYPE_VIDEO: i32 = 2;
+pub(crate) const UPLOAD_MEDIA_TYPE_FILE: i32 = 3;
 
 // ---------------------------------------------------------------------------
 // ILinkResponse wrapper (kept for QR code endpoints that may use it)
@@ -138,6 +146,10 @@ pub(crate) struct MediaEncryptInfo {
     pub encrypt_query_param: Option<String>,
     #[serde(default)]
     pub aes_key: Option<String>,
+    #[serde(default)]
+    pub encrypt_type: Option<i32>,
+    #[serde(default)]
+    pub full_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -167,11 +179,70 @@ pub(crate) struct SendMessageItem {
     pub item_type: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text_item: Option<SendTextItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_item: Option<SendMediaItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_item: Option<SendFileItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_item: Option<SendMediaItem>,
 }
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SendTextItem {
     pub text: String,
+}
+
+/// CDN media reference placed in an outgoing image/video item.
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct SendCdnMedia {
+    pub encrypt_query_param: String,
+    pub aes_key: String,
+    pub encrypt_type: i32,
+}
+
+/// Outgoing image/video item body.
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct SendMediaItem {
+    pub media: SendCdnMedia,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mid_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_size: Option<u64>,
+}
+
+/// Outgoing file item body.
+#[derive(Debug, Serialize, Clone)]
+pub(crate) struct SendFileItem {
+    pub media: SendCdnMedia,
+    pub file_name: String,
+    pub len: String,
+}
+
+// ---------------------------------------------------------------------------
+// getuploadurl
+// ---------------------------------------------------------------------------
+
+/// Request body for `ilink/bot/getuploadurl`.
+#[derive(Debug, Serialize)]
+pub(crate) struct GetUploadUrlRequest {
+    pub filekey: String,
+    pub media_type: i32,
+    pub to_user_id: String,
+    pub rawsize: u64,
+    pub rawfilemd5: String,
+    pub filesize: u64,
+    pub no_need_thumb: bool,
+    pub aeskey: String,
+    pub base_info: serde_json::Value,
+}
+
+/// Response from `ilink/bot/getuploadurl`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct GetUploadUrlResponse {
+    #[serde(default)]
+    pub upload_param: Option<String>,
+    #[serde(default)]
+    pub upload_full_url: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -321,6 +392,9 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hello".into() }),
+                    image_item: None,
+                    file_item: None,
+                    video_item: None,
                 }],
                 context_token: Some("ctx_abc".into()),
             },
@@ -348,6 +422,9 @@ mod tests {
                 item_list: vec![SendMessageItem {
                     item_type: ITEM_TYPE_TEXT,
                     text_item: Some(SendTextItem { text: "Hi".into() }),
+                    image_item: None,
+                    file_item: None,
+                    video_item: None,
                 }],
                 context_token: None,
             },

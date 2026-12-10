@@ -1,5 +1,7 @@
 mod api;
+mod inbound_media;
 mod login;
+mod outbound;
 mod plugin;
 mod types;
 

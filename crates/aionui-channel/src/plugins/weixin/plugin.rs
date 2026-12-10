@@ -1,13 +1,14 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use reqwest::Client;
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_POLL_TIMEOUT};
+use crate::constants::{WEIXIN_MAX_BACKOFF, WEIXIN_MESSAGE_DEDUP_TTL, WEIXIN_POLL_TIMEOUT};
 use crate::error::ChannelError;
 use crate::plugin::{ChannelPlugin, PluginCallbacks};
 use crate::types::{
@@ -16,10 +17,17 @@ use crate::types::{
 };
 
 use super::api::WeixinApi;
+use super::inbound_media::download_inbound_media;
+use super::outbound::{
+    PendingSend, deliver_pending_send, deliver_plan, flush_pending_outbound, plan_outbound, queue_outbound,
+};
 use super::types::{ITEM_TYPE_TEXT, ITEM_TYPE_VOICE, WeixinRawItem, WeixinRawMessage};
 
 /// Default base URL for the iLink Bot API.
 const DEFAULT_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
+
+/// Interval between dedup cache cleanup sweeps.
+const DEDUP_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// WeChat (iLink Bot) platform plugin.
 ///
@@ -32,8 +40,17 @@ pub struct WeixinPlugin {
     last_error: Option<String>,
     api: Option<Arc<WeixinApi>>,
     poll_handle: Option<JoinHandle<()>>,
+    cleanup_handle: Option<JoinHandle<()>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     context_tokens: Arc<DashMap<String, String>>,
+    /// Outbound messages the peer session refused, keyed by chat id.
+    ///
+    /// The iLink API only accepts bot-initiated sends once the peer session
+    /// is ready; until then the reply is parked here and flushed when the
+    /// peer messages the bot again.
+    pending_outbound: Arc<DashMap<String, Vec<PendingSend>>>,
+    /// Shared deduplication cache: message id → first-seen instant.
+    dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl Default for WeixinPlugin {
@@ -44,8 +61,11 @@ impl Default for WeixinPlugin {
             last_error: None,
             api: None,
             poll_handle: None,
+            cleanup_handle: None,
             shutdown_tx: None,
             context_tokens: Arc::new(DashMap::new()),
+            pending_outbound: Arc::new(DashMap::new()),
+            dedup_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -116,12 +136,32 @@ impl ChannelPlugin for WeixinPlugin {
 
         let api_clone = Arc::clone(self.api.as_ref().expect("api just set"));
         let context_tokens = Arc::clone(&self.context_tokens);
+        let pending_outbound = Arc::clone(&self.pending_outbound);
+        let dedup_cache = Arc::clone(&self.dedup_cache);
         self.poll_handle = Some(tokio::spawn(poll_loop(
             api_clone,
             callbacks.message_tx,
             shutdown_rx,
             context_tokens,
+            pending_outbound,
+            dedup_cache.clone(),
         )));
+
+        // Spawn the dedup cache cleanup task.
+        let dedup_for_cleanup = dedup_cache;
+        let mut cleanup_shutdown = self.shutdown_tx.as_ref().expect("shutdown_tx just set").subscribe();
+        self.cleanup_handle = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(DEDUP_CLEANUP_INTERVAL) => {
+                        cleanup_expired_messages(&dedup_for_cleanup).await;
+                    }
+                    _ = cleanup_shutdown.changed() => {
+                        break;
+                    }
+                }
+            }
+        }));
 
         self.status = PluginStatus::Ready;
         Ok(())
@@ -145,8 +185,14 @@ impl ChannelPlugin for WeixinPlugin {
             let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
         }
 
+        if let Some(handle) = self.cleanup_handle.take() {
+            handle.abort();
+        }
+
         self.api = None;
         self.context_tokens.clear();
+        self.pending_outbound.clear();
+        self.dedup_cache.lock().await.clear();
         self.status = PluginStatus::Stopped;
         info!("WeChat plugin stopped");
         Ok(())
@@ -158,11 +204,23 @@ impl ChannelPlugin for WeixinPlugin {
             .as_ref()
             .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
 
-        let text = message.text.as_deref().unwrap_or("").to_string();
         let context_token = self.context_tokens.get(chat_id).map(|v| v.clone());
 
-        api.send_message(chat_id, &text, context_token.as_deref()).await?;
-        Ok(String::new())
+        let plan = plan_outbound(&message)?;
+        match deliver_plan(api, chat_id, plan, context_token.as_deref()).await {
+            Ok(()) => Ok(String::new()),
+            // The peer session is not ready. Park the reply instead of
+            // dropping it: retrying right away only deepens the
+            // platform-side send penalty.
+            Err((e, pending)) if e.is_peer_session_not_ready() => {
+                queue_outbound(&self.pending_outbound, chat_id, pending);
+                warn!(chat_id = %chat_id, "WeChat session not ready; queued the reply for the next inbound message");
+                Err(ChannelError::PeerSessionNotReady(
+                    "微信会话未就绪，本次回复已排队；请在微信中给机器人发一条消息，机器人会立即补发。".to_owned(),
+                ))
+            }
+            Err((e, _)) => Err(e),
+        }
     }
 
     /// WeChat does not support editing messages.
@@ -206,6 +264,8 @@ async fn poll_loop(
     message_tx: tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
     mut shutdown_rx: watch::Receiver<bool>,
     context_tokens: Arc<DashMap<String, String>>,
+    pending_outbound: Arc<DashMap<String, Vec<PendingSend>>>,
+    dedup_cache: Arc<Mutex<HashMap<String, Instant>>>,
 ) {
     let mut buf = String::new();
     let mut consecutive_failures: u32 = 0;
@@ -228,11 +288,17 @@ async fn poll_loop(
                         resp.ret, resp.errcode
                     ))
                 } else {
-                    if let Some(new_buf) = resp.get_updates_buf {
-                        buf = new_buf;
-                    }
+                    advance_sync_buf(&mut buf, resp.get_updates_buf);
                     for msg in resp.msgs.unwrap_or_default() {
-                        handle_message(&msg, &message_tx, &context_tokens).await;
+                        handle_message(
+                            &msg,
+                            &api,
+                            &message_tx,
+                            &context_tokens,
+                            &pending_outbound,
+                            &dedup_cache,
+                        )
+                        .await;
                     }
                     Ok(())
                 }
@@ -290,6 +356,18 @@ fn backoff_delay(consecutive_failures: u32) -> Duration {
     Duration::from_secs(secs)
 }
 
+/// Advance the long-poll cursor.
+///
+/// An empty cursor means "no new position", not "start over": resetting it
+/// would replay the whole backlog and answer every message a second time.
+fn advance_sync_buf(current: &mut String, new_buf: Option<String>) {
+    if let Some(next) = new_buf
+        && !next.is_empty()
+    {
+        *current = next;
+    }
+}
+
 /// What to log for a single WeChat poll outcome, decided from the failure
 /// streak *before* this outcome is applied. Keeps the log-level policy in
 /// one pure, testable place; the loop performs the actual logging.
@@ -320,13 +398,26 @@ fn poll_log_action(prev_failures: u32, succeeded: bool) -> PollLogAction {
 
 async fn handle_message(
     msg: &WeixinRawMessage,
+    api: &WeixinApi,
     message_tx: &tokio::sync::mpsc::Sender<UnifiedIncomingMessage>,
     context_tokens: &DashMap<String, String>,
+    pending_outbound: &DashMap<String, Vec<PendingSend>>,
+    dedup_cache: &Arc<Mutex<HashMap<String, Instant>>>,
 ) {
     let from_user_id = match &msg.from_user_id {
         Some(id) if !id.is_empty() => id.clone(),
         _ => return,
     };
+
+    // The iLink long-poll API can deliver the same message more than once
+    // (cursor replay after a failed poll, or a reconnect). Dispatching it
+    // again would make the bot answer twice, so drop repeats by message id.
+    if let Some(msg_id) = msg.msg_id.as_deref().filter(|id| !id.is_empty())
+        && is_duplicate(dedup_cache, msg_id).await
+    {
+        debug!(msg_id, "dropping duplicate WeChat message");
+        return;
+    }
 
     // Store context_token for reply use
     if let Some(ctx) = &msg.context_token
@@ -335,10 +426,38 @@ async fn handle_message(
         context_tokens.insert(from_user_id.clone(), ctx.clone());
     }
 
-    let items = msg.item_list.as_deref().unwrap_or_default();
-    let (content_type, text, _has_media) = extract_content(items);
+    // A parked reply can only go out once the peer session is ready, and an
+    // inbound message is the signal that it is.
+    {
+        let chat_id = from_user_id.as_str();
+        let context_token = msg.context_token.clone();
+        let delivered = flush_pending_outbound(pending_outbound, chat_id, |send| {
+            let context_token = context_token.clone();
+            async move { deliver_pending_send(api, chat_id, &send, context_token.as_deref()).await }
+        })
+        .await;
+        if delivered > 0 {
+            info!(chat_id, delivered, "delivered queued WeChat messages");
+        }
+    }
 
-    if text.is_empty() {
+    let items = msg.item_list.as_deref().unwrap_or_default();
+    let (content_type, text, has_media) = extract_content(items);
+
+    let attachments = download_inbound_media(api, msg, items).await;
+
+    if has_media && attachments.is_empty() {
+        let _ = api
+            .send_message(
+                &from_user_id,
+                "附件未能下载或解密，请重新发送文件。",
+                msg.context_token.as_deref(),
+            )
+            .await;
+        return;
+    }
+    // A pure media message has no text; still dispatch so the agent sees it.
+    if text.is_empty() && attachments.is_empty() {
         return;
     }
 
@@ -362,7 +481,11 @@ async fn handle_message(
         content: UnifiedMessageContent {
             content_type,
             text,
-            attachments: None,
+            attachments: if attachments.is_empty() {
+                None
+            } else {
+                Some(attachments)
+            },
         },
         timestamp: chrono_now(),
         reply_to_message_id: None,
@@ -420,11 +543,35 @@ fn extract_content(items: &[WeixinRawItem]) -> (MessageContentType, String, bool
     (content_type, text, has_media)
 }
 
-fn chrono_now() -> i64 {
+pub(super) fn chrono_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+// ---------------------------------------------------------------------------
+// Deduplication
+// ---------------------------------------------------------------------------
+
+/// Check if a message id was already handled. If not, record it as seen.
+async fn is_duplicate(cache: &Arc<Mutex<HashMap<String, Instant>>>, msg_id: &str) -> bool {
+    let mut map = cache.lock().await;
+    if map.contains_key(msg_id) {
+        return true;
+    }
+    map.insert(msg_id.to_string(), Instant::now());
+    false
+}
+
+/// Remove expired entries from the dedup cache.
+async fn cleanup_expired_messages(cache: &Arc<Mutex<HashMap<String, Instant>>>) {
+    let mut map = cache.lock().await;
+    let before = map.len();
+    map.retain(|_, instant| instant.elapsed() < WEIXIN_MESSAGE_DEDUP_TTL);
+    let removed = before - map.len();
+    if removed > 0 {
+        debug!(removed, remaining = map.len(), "WeChat dedup cache cleanup");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -479,6 +626,62 @@ mod tests {
     fn log_action_recovered_after_failures() {
         assert_eq!(poll_log_action(1, true), PollLogAction::Recovered);
         assert_eq!(poll_log_action(5, true), PollLogAction::Recovered);
+    }
+
+    // -- dedup ---------------------------------------------------------------
+
+    #[tokio::test]
+    async fn dedup_first_seen_is_not_duplicate() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        assert!(!is_duplicate(&cache, "m1").await);
+    }
+
+    #[tokio::test]
+    async fn dedup_second_seen_is_duplicate() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        is_duplicate(&cache, "m1").await;
+        assert!(is_duplicate(&cache, "m1").await);
+        assert!(!is_duplicate(&cache, "m2").await);
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_messages_drops_stale_entries() {
+        let cache = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = cache.lock().await;
+            map.insert("fresh".to_string(), Instant::now());
+            map.insert(
+                "stale".to_string(),
+                Instant::now() - WEIXIN_MESSAGE_DEDUP_TTL - Duration::from_secs(1),
+            );
+        }
+        cleanup_expired_messages(&cache).await;
+        let map = cache.lock().await;
+        assert!(map.contains_key("fresh"));
+        assert!(!map.contains_key("stale"));
+    }
+
+    // -- sync buffer ---------------------------------------------------------
+
+    #[test]
+    fn sync_buffer_keeps_previous_cursor_when_response_is_empty() {
+        let mut buf = "cursor-1".to_string();
+        advance_sync_buf(&mut buf, Some(String::new()));
+        assert_eq!(buf, "cursor-1");
+    }
+
+    #[test]
+    fn sync_buffer_advances_on_non_empty_cursor() {
+        let mut buf = "cursor-1".to_string();
+        advance_sync_buf(&mut buf, Some("cursor-2".to_string()));
+        assert_eq!(buf, "cursor-2");
+    }
+
+    #[test]
+    fn sync_buffer_keeps_previous_cursor_when_absent() {
+        let mut buf = "cursor-1".to_string();
+        advance_sync_buf(&mut buf, None);
+        assert_eq!(buf, "cursor-1");
     }
 
     // -- extract_content -------------------------------------------------------
@@ -538,6 +741,8 @@ mod tests {
                 media: Some(super::super::types::MediaEncryptInfo {
                     encrypt_query_param: Some("enc".into()),
                     aes_key: Some("key".into()),
+                    encrypt_type: Some(1),
+                    full_url: None,
                 }),
                 ..Default::default()
             }),
@@ -601,8 +806,6 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(plugin.status(), PluginStatus::Error);
     }
-
-    // -- Test helpers -----------------------------------------------------------
 
     fn make_text_item(text: &str) -> WeixinRawItem {
         WeixinRawItem {

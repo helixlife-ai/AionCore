@@ -112,7 +112,7 @@ impl ChannelStreamRelay {
             let final_msg = ChannelMessageService::build_final_message(&formatted);
             match edit_message_id {
                 Some(msg_id) => {
-                    let _ = self
+                    if let Err(e) = self
                         .sender
                         .edit_message(
                             &self.config.owner_user_id,
@@ -121,10 +121,13 @@ impl ChannelStreamRelay {
                             msg_id,
                             final_msg,
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(error = %e, "failed to edit the final reply");
+                    }
                 }
                 None => {
-                    let _ = self
+                    if let Err(e) = self
                         .sender
                         .send_message(
                             &self.config.owner_user_id,
@@ -132,7 +135,10 @@ impl ChannelStreamRelay {
                             &self.config.chat_id,
                             final_msg,
                         )
-                        .await;
+                        .await
+                    {
+                        warn!(error = %e, "failed to send the final reply");
+                    }
                 }
             }
         }
@@ -188,7 +194,7 @@ impl ChannelStreamRelay {
                         } else {
                             "请在 Studio 中提交这一组问题，再继续对话。".to_owned()
                         };
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -196,7 +202,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 ChannelMessageService::build_streaming_message(&prompt),
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the question prompt");
+                        }
                     }
                 }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
@@ -208,7 +217,7 @@ impl ChannelStreamRelay {
                     Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -216,7 +225,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 flush_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the partial reply");
+                        }
                         text_buffer.clear();
                         has_content = false;
                     }
@@ -247,7 +259,7 @@ impl ChannelStreamRelay {
                             reply_to_message_id: None,
                             silent: None,
                         };
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -255,7 +267,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 error_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the error notice");
+                        }
                         break;
                     }
                     None => {}
@@ -264,7 +279,7 @@ impl ChannelStreamRelay {
                     if has_content && !text_buffer.trim().is_empty() {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -272,7 +287,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 final_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the final reply");
+                        }
                     }
                     break;
                 }
