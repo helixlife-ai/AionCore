@@ -19,6 +19,10 @@ use super::api::LarkApi;
 use super::frame::{
     METHOD_CONTROL, METHOD_DATA, build_ack_frame, build_ping_frame, decode_frame, encode_frame, get_header,
 };
+use super::media::{
+    AttachmentFailure, annotate_failed_attachments, build_download_failure_notice, download_lark_attachment,
+    send_local_file, send_local_image,
+};
 use super::types::{BotMenuEvent, CardActionEvent, MessageEvent, build_interactive_card, parse_lark_callback};
 use super::ws_session::{FragmentCache, parse_pong_config};
 
@@ -205,6 +209,32 @@ impl ChannelPlugin for LarkPlugin {
             .as_ref()
             .ok_or_else(|| ChannelError::PlatformApi("Plugin not initialized".into()))?;
 
+        match message.message_type {
+            crate::types::OutgoingMessageType::Image => {
+                let path = message
+                    .image_url
+                    .as_deref()
+                    .or(message.file_url.as_deref())
+                    .ok_or_else(|| ChannelError::MessageSendFailed("Lark image message has no path".into()))?;
+                return send_local_image(api, chat_id, path, message.text.as_deref()).await;
+            }
+            crate::types::OutgoingMessageType::File => {
+                let path = message
+                    .file_url
+                    .as_deref()
+                    .ok_or_else(|| ChannelError::MessageSendFailed("Lark file message has no path".into()))?;
+                return send_local_file(
+                    api,
+                    chat_id,
+                    path,
+                    message.file_name.as_deref(),
+                    message.text.as_deref(),
+                )
+                .await;
+            }
+            _ => {}
+        }
+
         let text = truncate_message(message.text.as_deref().unwrap_or(""), LARK_MESSAGE_LIMIT);
 
         let card_content = build_interactive_card(&text, message.buttons.as_deref());
@@ -304,6 +334,7 @@ async fn ws_loop(
             ws_url,
             service_id,
             initial_ping_secs,
+            &api,
             &message_tx,
             &confirm_tx,
             &dedup_cache,
@@ -335,10 +366,12 @@ async fn ws_loop(
 }
 
 /// Connect to the WebSocket and listen for binary protobuf frames.
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_listen(
     ws_url: &str,
     service_id: i32,
     initial_ping_secs: u64,
+    api: &Arc<LarkApi>,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
     dedup_cache: &Arc<Mutex<HashMap<String, Instant>>>,
@@ -381,12 +414,6 @@ async fn connect_and_listen(
                                 }
                             }
                             METHOD_DATA => {
-                                let ack = build_ack_frame(&frame);
-                                let ack_bytes = encode_frame(&ack);
-                                if let Err(e) = write.send(WsMessage::Binary(ack_bytes.into())).await {
-                                    warn!(error = %e, "Failed to send Lark ack frame");
-                                }
-
                                 let message_id = get_header(&frame.headers, "message_id")
                                     .unwrap_or("")
                                     .to_owned();
@@ -398,10 +425,15 @@ async fn connect_and_listen(
                                     .unwrap_or(0);
 
                                 if let Some(merged) = fragment_cache.push(&message_id, sum, seq, &frame.payload) {
+                                    let ack = build_ack_frame(&frame);
+                                    let ack_bytes = encode_frame(&ack);
+                                    if let Err(e) = write.send(WsMessage::Binary(ack_bytes.into())).await {
+                                        warn!(error = %e, "Failed to send Lark ack frame");
+                                    }
                                     let msg_type = get_header(&frame.headers, "type").unwrap_or("");
                                     if msg_type == "event" || msg_type == "card" {
                                         if let Ok(text) = String::from_utf8(merged) {
-                                            handle_ws_text(&text, msg_type, message_tx, confirm_tx, dedup_cache).await;
+                                            handle_ws_text(&text, msg_type, api, message_tx, confirm_tx, dedup_cache).await;
                                         } else {
                                             warn!("Lark frame payload is not valid UTF-8");
                                         }
@@ -477,6 +509,7 @@ fn handle_control_frame(frame: &super::frame::PbFrame) -> Option<Duration> {
 async fn handle_ws_text(
     text: &str,
     frame_type: &str,
+    api: &Arc<LarkApi>,
     message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
     confirm_tx: &mpsc::Sender<(String, String)>,
     dedup_cache: &Arc<Mutex<HashMap<String, Instant>>>,
@@ -511,7 +544,13 @@ async fn handle_ws_text(
             match event_type {
                 "im.message.receive_v1" => {
                     if let Some(event_data) = envelope.get("event").cloned() {
-                        handle_message_event(event_data, message_tx).await;
+                        if let Some(mid) = event_data.pointer("/message/message_id").and_then(|id| id.as_str())
+                            && !mid.is_empty()
+                            && is_duplicate(dedup_cache, &format!("message:{mid}")).await
+                        {
+                            return;
+                        }
+                        handle_message_event(event_data, api, message_tx).await;
                     }
                 }
                 "application.bot.menu_v6" => {
@@ -545,7 +584,15 @@ async fn handle_ws_text(
 // ---------------------------------------------------------------------------
 
 /// Handle an `im.message.receive_v1` event.
-async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::Sender<UnifiedIncomingMessage>) {
+///
+/// Media messages carry a `file_key`, not the bytes: the resource is fetched
+/// from Lark in a spawned task so a large attachment cannot stall the frame
+/// loop's ping/pong and drop the connection.
+async fn handle_message_event(
+    event_data: serde_json::Value,
+    api: &Arc<LarkApi>,
+    message_tx: &mpsc::Sender<UnifiedIncomingMessage>,
+) {
     let evt: MessageEvent = match serde_json::from_value(event_data.clone()) {
         Ok(e) => e,
         Err(e) => {
@@ -566,6 +613,17 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
         &evt.message.content,
         evt.message.mentions.as_deref(),
     );
+    // `post` (rich text) used to fall through to "[Unsupported message type]
+    // post]", losing the user's text and inline attachment. Log the decoded
+    // shape so this class of message is diagnosable from container logs.
+    if evt.message.message_type == "post" {
+        info!(
+            message_id = %evt.message.message_id,
+            text_len = text.len(),
+            attachment_count = attachments.as_ref().map_or(0, Vec::len),
+            "Lark rich-text (post) message decoded"
+        );
+    }
 
     let timestamp = evt
         .message
@@ -575,11 +633,17 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
         .map(|ms| ms / 1000)
         .unwrap_or_else(chrono_now);
 
-    let unified = UnifiedIncomingMessage {
+    let message_id = evt.message.message_id.clone();
+    let download_message_id = message_id.clone();
+    let chat_id = evt.message.chat_id.clone();
+    let parent_id = evt.message.parent_id.clone();
+
+    let notice_chat_id = chat_id.clone();
+    let build = move |text: String, attachments: Option<Vec<UnifiedAttachment>>| UnifiedIncomingMessage {
         owner_user_id: None,
-        id: evt.message.message_id.clone(),
+        id: message_id,
         platform: PluginType::Lark,
-        chat_id: evt.message.chat_id.clone(),
+        chat_id,
         user,
         content: UnifiedMessageContent {
             content_type,
@@ -587,12 +651,68 @@ async fn handle_message_event(event_data: serde_json::Value, message_tx: &mpsc::
             attachments,
         },
         timestamp,
-        reply_to_message_id: evt.message.parent_id.clone(),
+        reply_to_message_id: parent_id,
         action: None,
         raw: None,
     };
 
-    let _ = message_tx.send(unified).await;
+    let needs_download = attachments
+        .as_ref()
+        .is_some_and(|list| list.iter().any(|a| a.file_id.is_some()));
+    if needs_download {
+        let api = Arc::clone(api);
+        let message_tx = message_tx.clone();
+        tokio::spawn(async move {
+            let mut attachments = attachments;
+            let mut failures: Vec<AttachmentFailure> = Vec::new();
+            if let Some(list) = attachments.as_mut() {
+                for attachment in list.iter_mut() {
+                    let Some(file_key) = attachment.file_id.clone() else {
+                        continue;
+                    };
+                    // A post can carry BOTH images and files, so decide per
+                    // attachment (by mime) rather than from the message type.
+                    let resource_type = if matches!(content_type, MessageContentType::Photo)
+                        || attachment.mime_type.as_deref().is_some_and(|m| m.starts_with("image/"))
+                    {
+                        "image"
+                    } else {
+                        "file"
+                    };
+                    match download_lark_attachment(&api, &download_message_id, &file_key, resource_type, attachment)
+                        .await
+                    {
+                        Ok(path) => attachment.url = Some(path),
+                        Err(e) => {
+                            warn!(error = %e, file_key = %file_key, "Lark attachment download failed");
+                            failures.push(AttachmentFailure {
+                                file_name: attachment.file_name.clone().unwrap_or_else(|| file_key.clone()),
+                                detail: e.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+            let mut text = text;
+            if !failures.is_empty() {
+                // Report the failure to the user before the agent answers, and
+                // let the agent know the attachment never arrived so it does
+                // not answer the caption from stale context.
+                let notice = build_download_failure_notice(&api, &failures);
+                if let Err(e) = api
+                    .send_card(&notice_chat_id, &build_interactive_card(&notice, None))
+                    .await
+                {
+                    warn!(error = %e, "Lark attachment failure notice could not be sent");
+                }
+                text = annotate_failed_attachments(text, &failures);
+            }
+            let _ = message_tx.send(build(text, attachments)).await;
+        });
+        return;
+    }
+
+    let _ = message_tx.send(build(text, attachments)).await;
 }
 
 /// Handle a `card.action.trigger` event.
@@ -790,6 +910,49 @@ fn extract_message_content(
             }];
             (MessageContentType::Audio, String::new(), Some(attachments))
         }
+        "post" => {
+            // Rich-text message: users who paste text AND attach an inline
+            // file/image land here. Render the text and surface each embedded
+            // media item as its own attachment so the agent can read them.
+            let parsed = super::post::parse_post_content(content_json);
+            let mut text = parsed.text;
+            if let Some(ms) = mentions {
+                for m in ms {
+                    text = text.replace(&m.key, "").trim().to_string();
+                }
+            }
+            let attachments: Vec<UnifiedAttachment> = parsed
+                .media
+                .into_iter()
+                .map(|media| UnifiedAttachment {
+                    file_id: Some(media.key),
+                    file_name: media.file_name,
+                    mime_type: if media.resource_type == "image" {
+                        Some("image/jpeg".into())
+                    } else {
+                        None
+                    },
+                    file_size: None,
+                    url: None,
+                })
+                .collect();
+            let content_type = if text.starts_with('/') {
+                MessageContentType::Command
+            } else if attachments.is_empty() {
+                MessageContentType::Text
+            } else {
+                MessageContentType::Document
+            };
+            (
+                content_type,
+                text,
+                if attachments.is_empty() {
+                    None
+                } else {
+                    Some(attachments)
+                },
+            )
+        }
         _ => {
             // Unsupported type — treat as text with the raw JSON
             (
@@ -831,7 +994,7 @@ async fn cleanup_expired_events(cache: &Arc<Mutex<HashMap<String, Instant>>>) {
 // ---------------------------------------------------------------------------
 
 /// Truncate a message to the platform limit, appending "..." if truncated.
-fn truncate_message(text: &str, limit: usize) -> String {
+pub(super) fn truncate_message(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_string();
     }
@@ -1000,6 +1163,35 @@ mod tests {
     }
 
     #[test]
+    fn extract_post_with_caption_and_top_level_file() {
+        // Exact payload Lark delivers for "caption + one local file". The
+        // attachment is a sibling of the paragraphs, so the plugin must still
+        // hand the agent a downloadable attachment.
+        let content = r#"{"title":"","content":[[{"tag":"text","text":"这是啥"}]],
+            "content_v2":[[{"tag":"text","text":"这是啥"}]],
+            "files":[{"file_key":"file_v3_00187_abc","file_name":"bewly-settings.json","is_folder":false}]}"#;
+        let (ct, text, att) = extract_message_content("post", content, None);
+        assert_eq!(ct, MessageContentType::Document);
+        assert_eq!(text, "这是啥");
+        let atts = att.unwrap();
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].file_id.as_deref(), Some("file_v3_00187_abc"));
+        assert_eq!(atts[0].file_name.as_deref(), Some("bewly-settings.json"));
+        // A plain file must not be requested as an image resource.
+        assert!(atts[0].mime_type.is_none());
+    }
+
+    #[test]
+    fn extract_post_folder_only_produces_no_attachment() {
+        let content = r#"{"title":"","content":[[{"tag":"text","text":"看下"}]],
+            "files":[{"file_key":"fldcnXXXX","file_name":"设计稿","is_folder":true}]}"#;
+        let (ct, text, att) = extract_message_content("post", content, None);
+        assert_eq!(ct, MessageContentType::Text);
+        assert!(text.contains("设计稿"));
+        assert!(att.is_none());
+    }
+
+    #[test]
     fn extract_unsupported_type() {
         let (ct, text, _) = extract_message_content("sticker", "{}", None);
         assert_eq!(ct, MessageContentType::Text);
@@ -1129,6 +1321,13 @@ mod tests {
 
     // -- handle_ws_text integration -------------------------------------------
 
+    /// A LarkApi with placeholder credentials. Tests that exercise text/card
+    /// events never hit the network; only media events would, and those are not
+    /// driven from this module's unit tests.
+    fn test_api() -> Arc<LarkApi> {
+        Arc::new(LarkApi::new(reqwest::Client::new(), "cli_test", "secret_test"))
+    }
+
     #[tokio::test]
     async fn ws_text_event_dispatches_message() {
         let (message_tx, mut message_rx) = mpsc::channel(16);
@@ -1156,7 +1355,7 @@ mod tests {
             }
         }"#;
 
-        handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(payload, "event", &test_api(), &message_tx, &confirm_tx, &dedup_cache).await;
 
         let msg = message_rx.try_recv().unwrap();
         assert_eq!(msg.id, "msg_test_1");
@@ -1193,8 +1392,19 @@ mod tests {
             }
         }"#;
 
-        handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
-        handle_ws_text(payload, "event", &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(payload, "event", &test_api(), &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(payload, "event", &test_api(), &message_tx, &confirm_tx, &dedup_cache).await;
+
+        let redelivery = payload.replace("ev_dup_1", "ev_dup_2");
+        handle_ws_text(
+            &redelivery,
+            "event",
+            &test_api(),
+            &message_tx,
+            &confirm_tx,
+            &dedup_cache,
+        )
+        .await;
 
         assert!(message_rx.try_recv().is_ok());
         assert!(message_rx.try_recv().is_err());
@@ -1213,7 +1423,7 @@ mod tests {
             "open_chat_id": "oc_chat2"
         }"#;
 
-        handle_ws_text(payload, "card", &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(payload, "card", &test_api(), &message_tx, &confirm_tx, &dedup_cache).await;
 
         let msg = message_rx.try_recv().unwrap();
         assert_eq!(msg.chat_id, "oc_chat2");
@@ -1241,7 +1451,7 @@ mod tests {
             "open_chat_id": "oc_1"
         }"#;
 
-        handle_ws_text(payload, "card", &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(payload, "card", &test_api(), &message_tx, &confirm_tx, &dedup_cache).await;
 
         let (call_id, value) = confirm_rx.try_recv().unwrap();
         assert_eq!(call_id, "call_123");
@@ -1254,7 +1464,15 @@ mod tests {
         let (confirm_tx, _confirm_rx) = mpsc::channel(16);
         let dedup_cache = Arc::new(Mutex::new(HashMap::new()));
 
-        handle_ws_text("{}", "unknown_type", &message_tx, &confirm_tx, &dedup_cache).await;
+        handle_ws_text(
+            "{}",
+            "unknown_type",
+            &test_api(),
+            &message_tx,
+            &confirm_tx,
+            &dedup_cache,
+        )
+        .await;
 
         assert!(message_rx.try_recv().is_err());
     }

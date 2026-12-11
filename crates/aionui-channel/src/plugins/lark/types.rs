@@ -306,6 +306,34 @@ pub(crate) struct GenericResponse {
     pub msg: String,
 }
 
+/// Data returned by the image-upload endpoint.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadImageData {
+    pub image_key: String,
+}
+
+/// Data returned by the file-upload endpoint.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadFileData {
+    pub file_key: String,
+}
+
+/// Response wrapper for the image-upload endpoint.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadImageResponse {
+    pub code: i32,
+    pub msg: String,
+    pub data: Option<UploadImageData>,
+}
+
+/// Response wrapper for the file-upload endpoint.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UploadFileResponse {
+    pub code: i32,
+    pub msg: String,
+    pub data: Option<UploadFileData>,
+}
+
 // ---------------------------------------------------------------------------
 // Interactive card building helpers
 // ---------------------------------------------------------------------------

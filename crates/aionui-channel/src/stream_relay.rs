@@ -19,6 +19,9 @@ pub struct RelayConfig {
     pub plugin_id: String,
     pub chat_id: String,
     pub throttle_ms: u64,
+    /// Workspace the agent's reply `[AIONUI_CHANNEL_SEND]` paths resolve
+    /// against. `None` disables media delivery (relative paths are rejected).
+    pub workspace: Option<String>,
 }
 
 /// Per-platform minimum interval between streaming `edit_message` calls.
@@ -74,6 +77,89 @@ impl ChannelStreamRelay {
         Self { config, sender }
     }
 
+    /// Deliver one finished assistant reply.
+    ///
+    /// The reply may carry `[AIONUI_CHANNEL_SEND]` blocks; those are stripped
+    /// from the text and their files sent as separate image/file messages.
+    /// Rejected actions (missing file, path outside the workspace, too large)
+    /// are reported inline so the user is never left guessing.
+    async fn deliver_final(&self, raw_text: &str, edit_message_id: Option<&str>) {
+        let extract = crate::channel_send_protocol::extract_channel_send_protocol(raw_text);
+
+        let (accepted, rejected) = if extract.actions.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            crate::channel_send_protocol::resolve_channel_send_media(
+                extract.actions,
+                self.config.workspace.as_deref().map(std::path::Path::new),
+                &[],
+            )
+        };
+
+        let mut visible = extract.visible_text.clone();
+        for rejection in &rejected {
+            let notice = format_rejection_notice(rejection);
+            if visible.is_empty() {
+                visible = notice;
+            } else {
+                visible.push_str("\n\n");
+                visible.push_str(&notice);
+            }
+        }
+
+        let formatted = format_text_for_platform(&visible, self.config.platform);
+        if !formatted.trim().is_empty() {
+            let final_msg = ChannelMessageService::build_final_message(&formatted);
+            match edit_message_id {
+                Some(msg_id) => {
+                    if let Err(e) = self
+                        .sender
+                        .edit_message(
+                            &self.config.owner_user_id,
+                            &self.config.plugin_id,
+                            &self.config.chat_id,
+                            msg_id,
+                            final_msg,
+                        )
+                        .await
+                    {
+                        warn!(error = %e, "failed to edit the final reply");
+                    }
+                }
+                None => {
+                    if let Err(e) = self
+                        .sender
+                        .send_message(
+                            &self.config.owner_user_id,
+                            &self.config.plugin_id,
+                            &self.config.chat_id,
+                            final_msg,
+                        )
+                        .await
+                    {
+                        warn!(error = %e, "failed to send the final reply");
+                    }
+                }
+            }
+        }
+
+        for media in accepted {
+            let message = build_media_message(&media);
+            if let Err(e) = self
+                .sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    message,
+                )
+                .await
+            {
+                warn!(error = %e, file = %media.path.display(), "channel media send failed");
+            }
+        }
+    }
+
     /// Run the relay loop until the agent stream ends.
     pub async fn run(self, rx: broadcast::Receiver<AgentStreamEvent>) {
         if is_weixin_platform(self.config.platform) {
@@ -90,6 +176,38 @@ impl ChannelStreamRelay {
 
         loop {
             match rx.recv().await {
+                Ok(AgentStreamEvent::Ask(payload)) => {
+                    if let Some(questions) = payload["questions"].as_array() {
+                        let prompt = if questions.len() == 1 {
+                            let q = &questions[0];
+                            let labels: Vec<_> = q["options"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|o| o["label"].as_str())
+                                .collect();
+                            format!(
+                                "{}\n{}\n请直接回复你的选择或要求。",
+                                q["question"].as_str().unwrap_or("请选择处理方式"),
+                                labels.join(" / ")
+                            )
+                        } else {
+                            "请在 Studio 中提交这一组问题，再继续对话。".to_owned()
+                        };
+                        if let Err(e) = self
+                            .sender
+                            .send_message(
+                                &self.config.owner_user_id,
+                                &self.config.plugin_id,
+                                &self.config.chat_id,
+                                ChannelMessageService::build_streaming_message(&prompt),
+                            )
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the question prompt");
+                        }
+                    }
+                }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
                     Some(StreamAction::AppendText(chunk)) => {
                         text_buffer.push_str(&chunk);
@@ -99,7 +217,7 @@ impl ChannelStreamRelay {
                     Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -107,25 +225,18 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 flush_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the partial reply");
+                        }
                         text_buffer.clear();
                         has_content = false;
                     }
                     Some(StreamAction::ToolCall { .. }) => {}
                     Some(StreamAction::Finish) => {
-                        if has_content && !text_buffer.trim().is_empty() {
-                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                            let final_msg = ChannelMessageService::build_final_message(&formatted);
-                            let _ = self
-                                .sender
-                                .send_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    final_msg,
-                                )
-                                .await;
-                        }
+                        // WeChat has no edit: deliver the final reply (and any
+                        // protocol media) as new sends.
+                        self.deliver_final(&text_buffer, None).await;
                         info!(
                             plugin_id = %self.config.plugin_id,
                             chat_id = %self.config.chat_id,
@@ -148,7 +259,7 @@ impl ChannelStreamRelay {
                             reply_to_message_id: None,
                             silent: None,
                         };
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -156,7 +267,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 error_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the error notice");
+                        }
                         break;
                     }
                     None => {}
@@ -165,7 +279,7 @@ impl ChannelStreamRelay {
                     if has_content && !text_buffer.trim().is_empty() {
                         let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                         let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        let _ = self
+                        if let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -173,7 +287,10 @@ impl ChannelStreamRelay {
                                 &self.config.chat_id,
                                 final_msg,
                             )
-                            .await;
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the final reply");
+                        }
                     }
                     break;
                 }
@@ -309,20 +426,12 @@ impl ChannelStreamRelay {
     }
 
     async fn send_final_edit(&self, text_buffer: &str, has_content: bool, msg_id: &str) {
-        if has_content {
-            let formatted = format_text_for_platform(text_buffer, self.config.platform);
-            let final_msg = ChannelMessageService::build_final_message(&formatted);
-            let _ = self
-                .sender
-                .edit_message(
-                    &self.config.owner_user_id,
-                    &self.config.plugin_id,
-                    &self.config.chat_id,
-                    msg_id,
-                    final_msg,
-                )
-                .await;
+        if !has_content {
+            return;
         }
+        // Edit the streaming placeholder into the final reply text, then send
+        // any `[AIONUI_CHANNEL_SEND]` media as follow-up messages.
+        self.deliver_final(text_buffer, Some(msg_id)).await;
     }
 }
 
@@ -332,6 +441,63 @@ impl ChannelStreamRelay {
 /// overwriting it with a tool-status indicator or deferring it until Finish.
 fn is_weixin_platform(platform: PluginType) -> bool {
     matches!(platform, PluginType::Weixin)
+}
+
+/// Human-facing notice for a channel-send action we refused to deliver.
+fn format_rejection_notice(rejection: &crate::channel_send_protocol::RejectedChannelMedia) -> String {
+    use crate::channel_send_protocol::ChannelMediaRejectReason;
+
+    let name = rejection
+        .file_name
+        .clone()
+        .or_else(|| {
+            std::path::Path::new(&rejection.path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| rejection.path.clone());
+
+    match rejection.reason {
+        ChannelMediaRejectReason::OutsideAllowed => {
+            format!("\u{26a0}\u{fe0f} Couldn't send {name}: the file is outside the allowed send directories.")
+        }
+        ChannelMediaRejectReason::TooLarge => format!("\u{26a0}\u{fe0f} Couldn't send {name}: the file is too large."),
+        ChannelMediaRejectReason::NotFound => format!("\u{26a0}\u{fe0f} Couldn't send {name}: the file was not found."),
+        ChannelMediaRejectReason::NotFile => {
+            format!("\u{26a0}\u{fe0f} Couldn't send {name}: it is not a regular file.")
+        }
+        ChannelMediaRejectReason::WorkspaceUnavailable => {
+            format!("\u{26a0}\u{fe0f} Couldn't send {name}: no workspace is available for relative paths.")
+        }
+    }
+}
+
+/// Build an outgoing image/file message for a resolved media action.
+///
+/// The plugin reads the local path from `file_url` / `image_url`; the caption
+/// (when present) travels in `text`.
+fn build_media_message(media: &crate::channel_send_protocol::ResolvedChannelMedia) -> UnifiedOutgoingMessage {
+    use crate::channel_send_protocol::ChannelMediaKind;
+
+    let path = media.path.to_string_lossy().into_owned();
+    let (message_type, image_url, file_url) = match media.kind {
+        ChannelMediaKind::Image => (OutgoingMessageType::Image, Some(path), None),
+        ChannelMediaKind::File => (OutgoingMessageType::File, None, Some(path)),
+    };
+
+    UnifiedOutgoingMessage {
+        message_type,
+        text: media.caption.clone(),
+        parse_mode: None,
+        buttons: None,
+        keyboard: None,
+        image_url,
+        file_url,
+        file_name: Some(media.file_name.clone()),
+        media_actions: None,
+        reply_to_message_id: None,
+        silent: None,
+    }
 }
 
 // ── Test helpers (pub so integration tests can use them) ─────────

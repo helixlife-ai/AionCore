@@ -5,7 +5,7 @@ use aionui_ai_agent::protocol::events::{
     ErrorEventData, FinishEventData, TextEventData, ToolCallEventData, ToolCallStatus,
 };
 use aionui_channel::stream_relay::{ChannelStreamRelay, MessageRecorder, RelayConfig, throttle_ms_for_platform};
-use aionui_channel::types::PluginType;
+use aionui_channel::types::{OutgoingMessageType, PluginType};
 use tokio::sync::broadcast;
 
 // ── RelayConfig construction ─────────────────────────────────────
@@ -30,12 +30,140 @@ fn relay_config_fields() {
         plugin_id: "telegram".into(),
         chat_id: "123".into(),
         throttle_ms: 500,
+        workspace: None,
     };
     assert_eq!(config.throttle_ms, 500);
     assert_eq!(config.plugin_id, "telegram");
 }
 
 // ── Full relay run with mock ChannelSender ───────────────────────
+
+#[tokio::test]
+async fn relay_strips_channel_send_block_and_dispatches_media() {
+    let temp = std::env::temp_dir().join(format!(
+        "aionui-relay-media-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("chart.png"), b"png-bytes").unwrap();
+
+    let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let config = RelayConfig {
+        owner_user_id: "system_default_user".to_owned(),
+        platform: PluginType::Telegram,
+        plugin_id: "telegram".into(),
+        chat_id: "chat_1".into(),
+        throttle_ms: 10,
+        workspace: Some(temp.to_string_lossy().into_owned()),
+    };
+    let relay = ChannelStreamRelay::new(config, recorder.clone());
+    let rx = event_tx.subscribe();
+
+    let reply = "Here is your chart.\n\n[AIONUI_CHANNEL_SEND]\n{\"type\":\"image\",\"path\":\"chart.png\",\"caption\":\"Chart\"}\n[/AIONUI_CHANNEL_SEND]";
+    event_tx
+        .send(AgentStreamEvent::Text(TextEventData { content: reply.into() }))
+        .unwrap();
+    event_tx
+        .send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    // The visible text must not leak the protocol marker.
+    let edits = recorder.take_edits();
+    let final_edit = edits.last().expect("final edit");
+    let text = final_edit.text.as_deref().unwrap();
+    assert!(text.contains("Here is your chart."));
+    assert!(!text.contains("AIONUI_CHANNEL_SEND"));
+
+    // The image rides as its own outgoing message with the caption.
+    let sends = recorder.take_sends();
+    let media = sends
+        .iter()
+        .find(|m| m.message_type == OutgoingMessageType::Image)
+        .expect("image message dispatched");
+    assert_eq!(media.message_type, OutgoingMessageType::Image);
+    assert_eq!(media.text.as_deref(), Some("Chart"));
+    assert!(media.image_url.as_deref().unwrap().ends_with("chart.png"));
+
+    std::fs::remove_dir_all(&temp).ok();
+}
+
+#[tokio::test]
+async fn lark_and_weixin_relay_one_generated_document() {
+    let dir = std::env::temp_dir().join(format!("channel-document-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("summary.md");
+    std::fs::write(&file, "# Summary").unwrap();
+    for platform in [PluginType::Lark, PluginType::Weixin] {
+        let recorder = Arc::new(MessageRecorder::new());
+        let relay = ChannelStreamRelay::new(
+            RelayConfig {
+                owner_user_id: "owner".into(),
+                platform,
+                plugin_id: platform.to_string(),
+                chat_id: "chat".into(),
+                throttle_ms: 10,
+                workspace: Some(dir.to_string_lossy().into_owned()),
+            },
+            recorder.clone(),
+        );
+        let (tx, rx) = broadcast::channel(8);
+        tx.send(AgentStreamEvent::Text(TextEventData {
+            content: "Summary attached.\n[AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"summary.md\"}\n[/AIONUI_CHANNEL_SEND]".into(),
+        })).unwrap();
+        tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+            .unwrap();
+        relay.run(rx).await;
+        let sends = recorder.take_sends();
+        let files: Vec<_> = sends
+            .iter()
+            .filter(|msg| msg.message_type == OutgoingMessageType::File)
+            .collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name.as_deref(), Some("summary.md"));
+        assert_eq!(
+            std::fs::read_to_string(files[0].file_url.as_ref().unwrap()).unwrap(),
+            "# Summary"
+        );
+    }
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[tokio::test]
+async fn weixin_forwards_a_pending_question_before_turn_completion() {
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        recorder.clone(),
+    );
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Ask(
+        serde_json::json!({"questions":[{"question":"Which format?", "options":[{"label":"Markdown"}]}]}),
+    ))
+    .unwrap();
+    drop(tx);
+    relay.run(rx).await;
+    assert!(recorder.take_sends().iter().any(|m| {
+        m.text
+            .as_deref()
+            .is_some_and(|s| s.contains("Which format?") && s.contains("Markdown"))
+    }));
+}
 
 #[tokio::test]
 async fn relay_sends_thinking_then_final_message() {
@@ -48,6 +176,7 @@ async fn relay_sends_thinking_then_final_message() {
         plugin_id: "telegram".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
 
@@ -90,6 +219,7 @@ async fn relay_handles_error_event() {
         plugin_id: "telegram".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
     let rx = event_tx.subscribe();
@@ -122,6 +252,7 @@ async fn weixin_flushes_pending_text_before_tool_call() {
         plugin_id: "weixin".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000, // large throttle so the mid-stream edit doesn't fire
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
     let rx = event_tx.subscribe();
@@ -176,6 +307,7 @@ async fn telegram_does_not_flush_text_before_tool_call() {
         plugin_id: "telegram".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000,
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
     let rx = event_tx.subscribe();
@@ -220,6 +352,7 @@ async fn weixin_skips_flush_when_buffer_is_empty() {
         plugin_id: "weixin".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10_000,
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
     let rx = event_tx.subscribe();
@@ -259,6 +392,7 @@ async fn relay_handles_channel_closed() {
         plugin_id: "telegram".into(),
         chat_id: "chat_1".into(),
         throttle_ms: 10,
+        workspace: None,
     };
     let relay = ChannelStreamRelay::new(config, recorder.clone());
     let rx = event_tx.subscribe();

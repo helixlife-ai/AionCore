@@ -528,6 +528,7 @@ dependencies = [
 name = "aionui-channel"
 version = "0.2.2"
 dependencies = [
+ "aes",
  "aionui-ai-agent",
  "aionui-api-types",
  "aionui-auth",
@@ -539,9 +540,11 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "cipher",
  "dashmap",
  "futures-util",
  "getrandom 0.2.17",
+ "md-5",
  "prost",
  "regex",
  "reqwest",
@@ -1819,6 +1822,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdd35008169921d80bc60d3d0ab416eecb028c4cd653352907921d95084790be"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "block-padding"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
+dependencies = [
+ "generic-array",
 ]
 
 [[package]]
@@ -3571,6 +3583,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
+ "block-padding",
  "generic-array",
 ]
 

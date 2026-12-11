@@ -6094,6 +6094,22 @@ async fn send_message_persists_openclaw_gateway_unreachable_tip_when_turn_build_
 }
 
 #[tokio::test]
+async fn send_message_file_without_caption_is_accepted() {
+    let root = tempfile::tempdir().unwrap();
+    let (svc, _bc, _repo, task_mgr) = make_service_with_workspace_root(root.path().to_owned());
+    svc.with_project_service(make_injected_project_service(root.path()).await);
+    let conv = svc.create("user_1", make_create_req()).await.unwrap();
+    let path = root.path().join("2009-01.pdf");
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    let req = serde_json::from_value(json!({
+        "content": "",
+        "files": [{ "kind": "local", "path": path }]
+    }))
+    .unwrap();
+    svc.send_message("user_1", &conv.id, req, &task_mgr).await.unwrap();
+}
+
+#[tokio::test]
 async fn send_message_empty_content_returns_bad_request() {
     let (svc, _broadcaster, _repo, _task_mgr) = make_service();
     let task_mgr: Arc<dyn IWorkerTaskManager> = Arc::new(MockTaskManager::new());

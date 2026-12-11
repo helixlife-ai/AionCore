@@ -91,6 +91,19 @@ impl ChannelOrchestrator {
                     session_id,
                     conversation_id,
                 }) => {
+                    let files = incoming_attachment_refs(&msg);
+                    // An attachment that never downloaded leaves nothing to
+                    // answer: the platform plugin already told the user why
+                    // it is missing, and an empty prompt only burns a turn.
+                    let expects_attachment = msg
+                        .content
+                        .attachments
+                        .as_ref()
+                        .is_some_and(|items| items.iter().any(|a| a.file_id.is_some()));
+                    if expects_attachment && files.is_empty() && text.trim().is_empty() {
+                        info!(chat_id = %chat_id, "skipping dispatch: no text and no downloaded attachment");
+                        return;
+                    }
                     handle_dispatched(
                         &msg_svc,
                         &session_mgr,
@@ -99,6 +112,7 @@ impl ChannelOrchestrator {
                         &session_id,
                         conversation_id.as_deref(),
                         &text,
+                        files,
                         platform,
                         &plugin_id,
                         &chat_id,
@@ -140,14 +154,18 @@ async fn send_action_response(
 
         match response.behavior {
             ActionBehavior::Edit => {
-                if let Some(ref edit_id) = response.edit_message_id {
-                    let _ = sender
+                if let Some(ref edit_id) = response.edit_message_id
+                    && let Err(e) = sender
                         .edit_message(owner_user_id, plugin_id, chat_id, edit_id, outgoing)
-                        .await;
+                        .await
+                {
+                    warn!(error = %e, "failed to edit the action response");
                 }
             }
             _ => {
-                let _ = sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await;
+                if let Err(e) = sender.send_message(owner_user_id, plugin_id, chat_id, outgoing).await {
+                    warn!(error = %e, "failed to send the action response");
+                }
             }
         }
     }
@@ -162,6 +180,7 @@ async fn handle_dispatched(
     session_id: &str,
     conversation_id: Option<&str>,
     text: &str,
+    files: Vec<aionui_api_types::ChatFileRef>,
     platform: crate::types::PluginType,
     plugin_id: &str,
     chat_id: &str,
@@ -178,7 +197,10 @@ async fn handle_dispatched(
         }
     };
 
-    let send_result = match msg_svc.send_to_agent(owner_user_id, &session, text, platform).await {
+    let send_result = match msg_svc
+        .send_to_agent(owner_user_id, &session, text, files, platform)
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             error!(error = %e, "failed to send to agent");
@@ -195,7 +217,9 @@ async fn handle_dispatched(
                 reply_to_message_id: None,
                 silent: None,
             };
-            let _ = sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await;
+            if let Err(send_err) = sender.send_message(owner_user_id, plugin_id, chat_id, err_msg).await {
+                warn!(error = %send_err, "failed to send the processing error notice");
+            }
             return;
         }
     };
@@ -217,6 +241,7 @@ async fn handle_dispatched(
             plugin_id: plugin_id.to_owned(),
             chat_id: chat_id.to_owned(),
             throttle_ms: throttle_ms_for_platform(platform),
+            workspace: send_result.workspace.clone(),
         };
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
         tokio::spawn(relay.run(rx));
@@ -234,4 +259,22 @@ fn handle_confirm(call_id: &str, value: &str) {
     // so this path is rarely hit. When needed, we can add a
     // call_id→conversation_id lookup via IWorkerTaskManager.
     info!(call_id = %call_id, value = %value, "forwarding tool confirmation");
+}
+
+/// Turn an incoming message's downloaded attachments into chat file refs.
+///
+/// Plugins that receive media (Lark, WeChat) download it to a local path and
+/// put that path in `UnifiedAttachment.url`; `Local` is the right ref for a
+/// path the backend itself produced and trusts.
+fn incoming_attachment_refs(msg: &UnifiedIncomingMessage) -> Vec<aionui_api_types::ChatFileRef> {
+    msg.content
+        .attachments
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|attachment| attachment.url.as_deref())
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| aionui_api_types::ChatFileRef::Local { path: path.to_owned() })
+        .collect()
 }
