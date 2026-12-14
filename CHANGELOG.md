@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.3](https://github.com/helixlife-ai/AionCore/releases/tag/v0.2.3) (2026-12-11)
+
+Fork release published from `helixlife-ai/AionCore`. It carries the channel
+media transfer work on top of upstream v0.2.2.
+
+
+### Features
+
+* **channel:** relay agent media via AIONUI_CHANNEL_SEND blocks ([86718aa5](https://github.com/helixlife-ai/AionCore/commit/86718aa5313b0d6cfc2c9fade2fd1c3a9d0a4855))
+* **lark:** download inbound post media and send files and images ([90663ff1](https://github.com/helixlife-ai/AionCore/commit/90663ff17f1d71d691cb42386d3d16a673971765))
+* **weixin:** download inbound media and send files to users ([cf67bc12](https://github.com/helixlife-ai/AionCore/commit/cf67bc127df9b1997291383c2c57563d5dba7bf4))
+
+
+### Build
+
+* **release:** publish only the linux-arm64 artifact, matching the Agent Hub container image ([f24363a0](https://github.com/helixlife-ai/AionCore/commit/f24363a010ce92578791ba330ef102a3ff5f1b5c))
+
 ## [0.2.2](https://github.com/iOfficeAI/AionCore/compare/v0.2.1...v0.2.2) (2026-09-09)
 
 
