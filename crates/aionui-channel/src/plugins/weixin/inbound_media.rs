@@ -10,7 +10,9 @@ use crate::types::{MessageContentType, UnifiedAttachment};
 
 use super::api::WeixinApi;
 use super::plugin::chrono_now;
-use super::types::{ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, WeixinRawItem, WeixinRawMessage};
+use super::types::{
+    ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, MediaEncryptInfo, WeixinRawItem, WeixinRawMessage,
+};
 
 /// Download and decrypt every media item on an inbound WeChat message.
 ///
@@ -39,7 +41,11 @@ pub(super) async fn download_inbound_media(
         };
         let Some(data) = data else { continue };
         let Some(media) = data.media.as_ref() else { continue };
-        let Some(encrypt_query_param) = media.encrypt_query_param.clone().filter(|p| !p.is_empty()) else {
+        let Some((encrypt_query_param, full_url)) = media_download_reference(media) else {
+            warn!(
+                item_type = item.item_type,
+                "WeChat inbound media has no download URL or encrypted query parameter"
+            );
             continue;
         };
 
@@ -57,17 +63,14 @@ pub(super) async fn download_inbound_media(
         };
         let encrypt_type = media.encrypt_type.unwrap_or(1);
 
-        let bytes = match api
-            .fetch_media_bytes(&encrypt_query_param, media.full_url.as_deref())
-            .await
-        {
+        let bytes = match api.fetch_media_bytes(encrypt_query_param, full_url).await {
             Ok(bytes) => bytes,
             Err(e) => {
                 warn!(
                     error = %e,
                     item_type = item.item_type,
                     param_len = encrypt_query_param.len(),
-                    full_url = media.full_url.is_some(),
+                    full_url = full_url.is_some(),
                     "WeChat inbound media download failed"
                 );
                 continue;
@@ -177,6 +180,21 @@ fn hex_prefix(bytes: &[u8]) -> String {
     bytes.iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Return the CDN download arguments accepted by the iLink media protocol.
+///
+/// Some messages provide only `full_url`; requiring `encrypt_query_param` as
+/// well makes those otherwise valid attachments look like missing media.
+fn media_download_reference(media: &MediaEncryptInfo) -> Option<(&str, Option<&str>)> {
+    let encrypt_query_param = media
+        .encrypt_query_param
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let full_url = media.full_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    (encrypt_query_param.is_some() || full_url.is_some())
+        .then_some((encrypt_query_param.unwrap_or_default(), full_url))
+}
+
 fn default_ext(kind: MessageContentType) -> &'static str {
     match kind {
         MessageContentType::Photo => "jpg",
@@ -229,6 +247,24 @@ fn sanitize_segment(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_url_is_a_valid_download_reference_without_query_param() {
+        let media = super::super::types::MediaEncryptInfo {
+            full_url: Some(" https://cdn.example.test/file?id=1 ".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            media_download_reference(&media),
+            Some(("", Some("https://cdn.example.test/file?id=1")))
+        );
+    }
+
+    #[test]
+    fn media_without_download_reference_is_rejected() {
+        assert!(media_download_reference(&Default::default()).is_none());
+    }
 
     // -- looks_like_plain_media ------------------------------------------------
 
