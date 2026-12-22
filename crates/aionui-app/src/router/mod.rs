@@ -2,6 +2,7 @@
 
 mod antigravity_hook;
 mod clipboard_writer;
+mod cron_channel_notifier;
 mod fs_monitor;
 mod health;
 mod item_revealer;

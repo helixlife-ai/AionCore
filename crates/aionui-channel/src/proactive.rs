@@ -1,0 +1,153 @@
+//! Bot-initiated delivery: push an assistant reply to the IM chat behind a
+//! conversation when no inbound message started the turn (e.g. a cron run).
+
+use std::sync::Arc;
+
+use aionui_db::{IChannelRepository, IConversationRepository};
+use tracing::{debug, info, warn};
+
+use crate::error::ChannelError;
+use crate::stream_relay::{ChannelSender, ChannelStreamRelay, RelayConfig, throttle_ms_for_platform};
+use crate::types::PluginType;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChannelTarget {
+    platform: PluginType,
+    chat_id: String,
+    workspace: Option<String>,
+}
+
+/// Resolves the IM chat bound to a conversation and sends replies to it.
+pub struct ProactiveChannelDelivery {
+    conversation_repo: Arc<dyn IConversationRepository>,
+    channel_repo: Arc<dyn IChannelRepository>,
+    sender: Arc<dyn ChannelSender>,
+}
+
+impl ProactiveChannelDelivery {
+    pub fn new(
+        conversation_repo: Arc<dyn IConversationRepository>,
+        channel_repo: Arc<dyn IChannelRepository>,
+        sender: Arc<dyn ChannelSender>,
+    ) -> Self {
+        Self {
+            conversation_repo,
+            channel_repo,
+            sender,
+        }
+    }
+
+    /// Whether the conversation belongs to a chat we may still message.
+    pub async fn has_target(&self, owner_user_id: &str, conversation_id: &str) -> Result<bool, ChannelError> {
+        Ok(self.resolve_target(owner_user_id, conversation_id).await?.is_some())
+    }
+
+    /// Send a finished reply, including its `[AIONUI_CHANNEL_SEND]` media.
+    ///
+    /// Returns `false` when the conversation has no reachable chat. Platform
+    /// send failures are logged by the relay, as for interactive replies.
+    pub async fn deliver(&self, owner_user_id: &str, conversation_id: &str, text: &str) -> Result<bool, ChannelError> {
+        let Some(target) = self.resolve_target(owner_user_id, conversation_id).await? else {
+            return Ok(false);
+        };
+
+        let relay = ChannelStreamRelay::new(
+            RelayConfig {
+                owner_user_id: owner_user_id.to_owned(),
+                platform: target.platform,
+                plugin_id: target.platform.to_string(),
+                chat_id: target.chat_id,
+                throttle_ms: throttle_ms_for_platform(target.platform),
+                workspace: target.workspace,
+            },
+            Arc::clone(&self.sender),
+        );
+        relay.deliver_reply(text).await;
+        info!(
+            conversation_id,
+            platform = %target.platform,
+            text_len = text.len(),
+            "proactive channel reply dispatched"
+        );
+        Ok(true)
+    }
+
+    async fn resolve_target(
+        &self,
+        owner_user_id: &str,
+        conversation_id: &str,
+    ) -> Result<Option<ChannelTarget>, ChannelError> {
+        let Some(conversation) = self.conversation_repo.get(owner_user_id, conversation_id).await? else {
+            return Ok(None);
+        };
+        let Some(chat_id) = conversation
+            .channel_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|chat_id| !chat_id.is_empty())
+        else {
+            return Ok(None);
+        };
+
+        // Slack and Discord conversations are stored with the generic `aionui`
+        // source, so their platform is only known from the chat's user.
+        let source_platform = conversation.source.as_deref().and_then(PluginType::from_str_opt);
+        let Some(platform) = self
+            .authorized_platform(owner_user_id, chat_id, source_platform)
+            .await?
+        else {
+            warn!(
+                conversation_id,
+                source = conversation.source.as_deref().unwrap_or_default(),
+                "no authorized channel user for this chat; skipping proactive delivery"
+            );
+            return Ok(None);
+        };
+
+        let workspace = serde_json::from_str::<serde_json::Value>(&conversation.extra)
+            .ok()
+            .and_then(|extra| {
+                extra
+                    .get("workspace")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .map(str::to_owned)
+            });
+        debug!(conversation_id, platform = %platform, "resolved proactive channel target");
+
+        Ok(Some(ChannelTarget {
+            platform,
+            chat_id: chat_id.to_owned(),
+            workspace,
+        }))
+    }
+
+    /// Find the platform of a still-authorized user reachable at `chat_id`.
+    ///
+    /// The conversation outlives a revoked pairing, so its stored chat id alone
+    /// must not be trusted. Direct chats whose id is the platform user id are
+    /// matched on the user row because a settings sync wipes every session.
+    async fn authorized_platform(
+        &self,
+        owner_user_id: &str,
+        chat_id: &str,
+        source_platform: Option<PluginType>,
+    ) -> Result<Option<PluginType>, ChannelError> {
+        let users = self.channel_repo.get_all_users(owner_user_id).await?;
+        let sessions = self.channel_repo.get_all_sessions(owner_user_id).await?;
+
+        Ok(users.iter().find_map(|user| {
+            let platform = PluginType::from_str_opt(&user.platform_type)?;
+            let platform_matches = match source_platform {
+                Some(expected) => platform == expected,
+                None => matches!(platform, PluginType::Slack | PluginType::Discord),
+            };
+            let reachable = user.platform_user_id == chat_id
+                || sessions
+                    .iter()
+                    .any(|session| session.user_id == user.id && session.chat_id.as_deref() == Some(chat_id));
+            (platform_matches && reachable).then_some(platform)
+        }))
+    }
+}

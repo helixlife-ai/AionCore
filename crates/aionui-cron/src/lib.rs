@@ -6,6 +6,7 @@ pub mod error;
 pub mod events;
 pub mod executor;
 pub mod prompt;
+pub mod result_notifier;
 pub mod routes;
 pub mod scheduler;
 pub mod service;
@@ -15,5 +16,6 @@ pub mod state;
 pub mod types;
 
 pub use events::CronEventEmitter;
+pub use result_notifier::CronResultNotifier;
 pub use routes::cron_routes;
 pub use state::CronRouterState;

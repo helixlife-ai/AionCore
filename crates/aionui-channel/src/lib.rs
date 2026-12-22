@@ -13,6 +13,7 @@ pub mod orchestrator;
 pub mod pairing;
 pub mod plugin;
 pub mod plugins;
+pub mod proactive;
 pub mod routes;
 pub mod session;
 pub mod stream_relay;
