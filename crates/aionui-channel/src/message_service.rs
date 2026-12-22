@@ -137,10 +137,29 @@ impl ChannelMessageService {
                 ))
             })?;
 
-        self.conversation_svc
+        let response = self
+            .conversation_svc
             .send_message(user_id, &conversation_id, req, &self.task_manager)
             .await
             .map_err(|e| ChannelError::MessageSendFailed(e.to_string()))?;
+
+        if response.delivered_midturn {
+            // The original turn already owns the stream relay; spawning a second
+            // ChannelStreamRelay on the same broadcast channel would duplicate
+            // every subsequent reply to the IM platform.
+            info!(
+                conversation_id = %conversation_id,
+                session_id = %session.id,
+                delivered_midturn = true,
+                has_stream = false,
+                "mid-turn message delivered to active agent turn"
+            );
+            return Ok(SendResult {
+                conversation_id,
+                workspace: None,
+                stream_rx: None,
+            });
+        }
 
         // Resolve the conversation workspace so the relay can anchor
         // `[AIONUI_CHANNEL_SEND]` relative paths written by the agent.
@@ -410,8 +429,9 @@ pub struct SendResult {
     /// relay to resolve relative `[AIONUI_CHANNEL_SEND]` paths.
     pub workspace: Option<String>,
     /// Agent event stream for the ChannelStreamRelay.
-    /// `None` when the agent task could not be found after sending
-    /// (should not happen in normal flow).
+    /// `None` when the message was delivered into an already-running turn
+    /// (e.g. mid-turn delivery or answering a pending ask) whose original
+    /// turn already owns the stream relay.
     pub stream_rx: Option<broadcast::Receiver<AgentStreamEvent>>,
 }
 

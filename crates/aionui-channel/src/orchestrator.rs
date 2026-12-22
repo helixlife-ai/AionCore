@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
 use crate::message_service::ChannelMessageService;
@@ -246,9 +246,9 @@ async fn handle_dispatched(
         let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
         tokio::spawn(relay.run(rx));
     } else {
-        warn!(
+        debug!(
             conversation_id = %send_result.conversation_id,
-            "no agent task for stream subscription"
+            "reusing existing stream relay for active turn"
         );
     }
 }

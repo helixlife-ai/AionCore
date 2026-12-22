@@ -548,3 +548,266 @@ async fn send_to_agent_without_assistant_name_falls_back_to_legacy_channel_name(
         .unwrap();
     assert_eq!(conversation.name, "tg-acp-codex-70880480");
 }
+
+struct MidturnScriptedAgent {
+    conversation_id: String,
+    workspace: String,
+    event_tx: broadcast::Sender<AgentStreamEvent>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    midturn_messages: Arc<Mutex<Vec<String>>>,
+}
+
+impl MidturnScriptedAgent {
+    fn new(
+        conversation_id: &str,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        midturn_messages: Arc<Mutex<Vec<String>>>,
+    ) -> Self {
+        let (event_tx, _) = broadcast::channel(32);
+        Self {
+            conversation_id: conversation_id.to_owned(),
+            workspace: std::env::temp_dir().to_string_lossy().into_owned(),
+            event_tx,
+            started,
+            release,
+            midturn_messages,
+        }
+    }
+}
+
+#[async_trait]
+impl IAgentTask for MidturnScriptedAgent {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Aionrs
+    }
+
+    fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
+    fn status(&self) -> Option<ConversationStatus> {
+        Some(ConversationStatus::Running)
+    }
+
+    fn last_activity_at(&self) -> TimestampMs {
+        0
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn supports_midturn_delivery(&self) -> bool {
+        true
+    }
+
+    async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
+        self.started.notify_one();
+        self.release.notified().await;
+        let _ = self.event_tx.send(AgentStreamEvent::Text(
+            aionui_ai_agent::protocol::events::TextEventData {
+                content: "hello once".to_owned(),
+            },
+        ));
+        let _ = self.event_tx.send(AgentStreamEvent::Finish(FinishEventData::default()));
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn kill(&self, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl IMockAgent for MidturnScriptedAgent {
+    async fn deliver_midturn(&self, data: SendMessageData) -> Result<(), AgentSendError> {
+        self.midturn_messages.lock().unwrap().push(data.content);
+        Ok(())
+    }
+}
+
+struct MidturnTaskManager {
+    agents: Mutex<std::collections::HashMap<String, AgentInstance>>,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    midturn_messages: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl IWorkerTaskManager for MidturnTaskManager {
+    fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
+        self.agents.lock().unwrap().get(conversation_id).cloned()
+    }
+
+    async fn get_or_build_task(
+        &self,
+        conversation_id: &str,
+        _options: BuildTaskOptions,
+    ) -> Result<AgentInstance, AgentError> {
+        let mut agents = self.agents.lock().unwrap();
+        if let Some(agent) = agents.get(conversation_id) {
+            return Ok(agent.clone());
+        }
+
+        let agent = AgentInstance::Mock(Arc::new(MidturnScriptedAgent::new(
+            conversation_id,
+            Arc::clone(&self.started),
+            Arc::clone(&self.release),
+            Arc::clone(&self.midturn_messages),
+        )));
+        agents.insert(conversation_id.to_owned(), agent.clone());
+        Ok(agent)
+    }
+
+    fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        self.agents.lock().unwrap().remove(conversation_id);
+        Ok(())
+    }
+
+    fn kill_and_wait(
+        &self,
+        conversation_id: &str,
+        reason: Option<AgentKillReason>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let _ = self.kill(conversation_id, reason);
+        Box::pin(std::future::ready(()))
+    }
+
+    async fn clear(&self) {
+        self.agents.lock().unwrap().clear();
+    }
+
+    fn active_count(&self) -> usize {
+        self.agents.lock().unwrap().len()
+    }
+
+    fn collect_idle(&self, _idle_threshold_ms: TimestampMs) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn send_to_agent_omits_stream_rx_on_midturn_delivery_preventing_duplicate_replies() {
+    use aionui_channel::stream_relay::{ChannelStreamRelay, MessageRecorder, RelayConfig};
+
+    let db = init_database_memory().await.unwrap();
+    let pool = db.pool().clone();
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let midturn_messages = Arc::new(Mutex::new(Vec::new()));
+
+    let task_manager: Arc<dyn IWorkerTaskManager> = Arc::new(MidturnTaskManager {
+        agents: Mutex::new(std::collections::HashMap::new()),
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        midturn_messages: Arc::clone(&midturn_messages),
+    });
+    let broadcaster = Arc::new(TestBroadcaster::new());
+    let conversation_svc = Arc::new(ConversationService::new(
+        std::env::temp_dir(),
+        Arc::clone(&broadcaster) as Arc<dyn EventBroadcaster>,
+        Arc::new(NoopSkillResolver),
+        Arc::clone(&task_manager),
+        Arc::new(SqliteConversationRepository::new(pool.clone())),
+        Arc::new(SqliteAgentMetadataRepository::new(pool.clone())),
+        Arc::new(SqliteAcpSessionRepository::new(pool.clone())),
+    ));
+
+    let settings = Arc::new(ChannelSettingsService::new(Arc::new(
+        SqliteClientPreferenceRepository::new(pool),
+    )));
+    let message_svc = ChannelMessageService::new(conversation_svc, Arc::clone(&task_manager), settings);
+
+    let initial_session = AssistantSessionRow {
+        id: "session-midturn".to_owned(),
+        user_id: "channel-user-midturn".to_owned(),
+        agent_type: "aionrs".to_owned(),
+        conversation_id: None,
+        workspace: None,
+        chat_id: Some("wx-chat-midturn".to_owned()),
+        created_at: 1,
+        last_activity: 1,
+    };
+
+    // 1. First message starts the turn and owns the stream relay.
+    let first = message_svc
+        .send_to_agent(
+            TEST_OWNER_USER_ID,
+            &initial_session,
+            "first message",
+            vec![],
+            PluginType::Weixin,
+        )
+        .await
+        .unwrap();
+    let rx1 = first.stream_rx.expect("first turn must return a stream receiver");
+
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay_config = RelayConfig {
+        owner_user_id: TEST_OWNER_USER_ID.to_owned(),
+        platform: PluginType::Weixin,
+        plugin_id: "weixin".to_owned(),
+        chat_id: "wx-chat-midturn".to_owned(),
+        throttle_ms: 500,
+        workspace: first.workspace.clone(),
+    };
+    let relay_handle = tokio::spawn(ChannelStreamRelay::new(relay_config, recorder.clone()).run(rx1));
+
+    let wait_timeout = std::time::Duration::from_secs(5);
+
+    // Wait until the background turn has entered agent.send_message.
+    tokio::time::timeout(wait_timeout, started.notified())
+        .await
+        .expect("background turn should enter agent.send_message");
+
+    // 2. Second message arrives mid-turn on the same conversation.
+    let active_session = AssistantSessionRow {
+        conversation_id: Some(first.conversation_id.clone()),
+        ..initial_session
+    };
+    let second = tokio::time::timeout(
+        wait_timeout,
+        message_svc.send_to_agent(
+            TEST_OWNER_USER_ID,
+            &active_session,
+            "second message",
+            vec![],
+            PluginType::Weixin,
+        ),
+    )
+    .await
+    .expect("second send_to_agent should not block")
+    .unwrap();
+    assert_eq!(second.conversation_id, first.conversation_id);
+    assert!(
+        second.stream_rx.is_none(),
+        "mid-turn delivery must reuse the existing turn's stream relay instead of returning a second receiver"
+    );
+    assert_eq!(midturn_messages.lock().unwrap().as_slice(), &["second message"]);
+
+    // 3. Finish the turn and confirm only a single reply was delivered.
+    release.notify_one();
+    tokio::time::timeout(wait_timeout, relay_handle)
+        .await
+        .expect("relay should finish after Finish event")
+        .unwrap();
+
+    let sent = recorder.take_sends();
+    assert_eq!(
+        sent.len(),
+        1,
+        "only the original relay should deliver the reply (no duplicate): {sent:?}"
+    );
+    assert_eq!(sent[0].text.as_deref(), Some("hello once"));
+}
