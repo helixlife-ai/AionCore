@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.4](https://github.com/helixlife-ai/AionCore/compare/v0.2.3...v0.2.4) (2026-12-22)
+
+
+### Features
+
+* **cron:** push scheduled task results to the bound channel chat ([#6](https://github.com/helixlife-ai/AionCore/issues/6)) ([1c31b2e](https://github.com/helixlife-ai/AionCore/commit/1c31b2eeb04a81a295b6c907d591eafd0b972ac4))
+
+
+### Bug Fixes
+
+* **channel:** reuse active stream relay on mid-turn delivery ([#5](https://github.com/helixlife-ai/AionCore/issues/5)) ([8b4576d](https://github.com/helixlife-ai/AionCore/commit/8b4576d4ec8dec1ca0cf38aa9a0f4dad3a5ac0f1))
+
 ## [0.2.3](https://github.com/helixlife-ai/AionCore/releases/tag/v0.2.3) (2026-12-11)
 
 Fork release published from `helixlife-ai/AionCore`. It carries the channel
