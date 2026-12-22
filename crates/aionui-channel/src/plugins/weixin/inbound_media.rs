@@ -10,9 +10,7 @@ use crate::types::{MessageContentType, UnifiedAttachment};
 
 use super::api::WeixinApi;
 use super::plugin::chrono_now;
-use super::types::{
-    ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, MediaEncryptInfo, WeixinRawItem, WeixinRawMessage,
-};
+use super::types::{ITEM_TYPE_FILE, ITEM_TYPE_IMAGE, MediaEncryptInfo, WeixinRawItem, WeixinRawMessage};
 
 /// Download and decrypt every media item on an inbound WeChat message.
 ///
@@ -191,8 +189,7 @@ fn media_download_reference(media: &MediaEncryptInfo) -> Option<(&str, Option<&s
         .map(str::trim)
         .filter(|p| !p.is_empty());
     let full_url = media.full_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
-    (encrypt_query_param.is_some() || full_url.is_some())
-        .then_some((encrypt_query_param.unwrap_or_default(), full_url))
+    (encrypt_query_param.is_some() || full_url.is_some()).then_some((encrypt_query_param.unwrap_or_default(), full_url))
 }
 
 fn default_ext(kind: MessageContentType) -> &'static str {
