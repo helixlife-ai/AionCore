@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aionui_ai_agent::AgentRegistry;
 use aionui_ai_agent::task_manager::IWorkerTaskManager;
@@ -22,9 +22,12 @@ use crate::prompt::{
     build_existing_conversation_prompt, build_new_conversation_prompt_with_skill_suggest,
     build_new_conversation_with_skill_prompt,
 };
+use crate::result_notifier::{
+    CronResultNotifier, append_push_rules, failure_notice, load_reply_segments, pushable_reply,
+};
 use crate::skill_file::{cron_skill_name, read_skill_content, write_raw_skill_file, write_skill_file};
 use crate::skill_suggest::SkillSuggestDetector;
-use crate::types::{CronJob, ExecutionMode};
+use crate::types::{CronJob, ExecutionMode, JobStatus};
 
 pub const RETRY_INTERVAL_MS: u64 = 30_000;
 pub const MAX_RETRIES_DEFAULT: i64 = 3;
@@ -63,6 +66,14 @@ pub struct JobExecutor {
     broadcaster: Arc<dyn EventBroadcaster>,
     agent_registry: Arc<AgentRegistry>,
     skill_suggest_detector: SkillSuggestDetector,
+    result_notifier: OnceLock<Arc<dyn CronResultNotifier>>,
+}
+
+/// Notifier plus the owner it must address, for a channel-bound conversation.
+struct PushTarget {
+    notifier: Arc<dyn CronResultNotifier>,
+    user_id: String,
+    conversation_id: String,
 }
 
 impl JobExecutor {
@@ -86,6 +97,14 @@ impl JobExecutor {
             broadcaster,
             agent_registry,
             skill_suggest_detector,
+            result_notifier: OnceLock::new(),
+        }
+    }
+
+    /// Set-once: the channel stack is assembled after the cron state.
+    pub fn set_result_notifier(&self, notifier: Arc<dyn CronResultNotifier>) {
+        if self.result_notifier.set(notifier).is_err() {
+            warn!("Cron result notifier is already set; ignoring the replacement");
         }
     }
 
@@ -682,6 +701,98 @@ impl JobExecutor {
         saved_skill: Option<&SavedSkillContext>,
         retry_on_busy: bool,
     ) -> ExecutionResult {
+        let push_target = self.resolve_push_target(conversation_id).await;
+        let started_at = now_ms();
+        let result = self
+            .dispatch_turn(job, conversation_id, saved_skill, retry_on_busy, push_target.is_some())
+            .await;
+        if let Some(target) = push_target {
+            self.push_result(job, target, started_at, &result).await;
+        }
+        result
+    }
+
+    async fn resolve_push_target(&self, conversation_id: &str) -> Option<PushTarget> {
+        let notifier = self.result_notifier.get()?;
+        let user_id = match self.conversation_repo.owner_user_id(conversation_id).await {
+            Ok(user_id) => user_id?,
+            Err(error) => {
+                warn!(conversation_id, error = %error, "Failed to resolve owner for cron result push");
+                return None;
+            }
+        };
+        notifier
+            .has_target(&user_id, conversation_id)
+            .await
+            .then(|| PushTarget {
+                notifier: Arc::clone(notifier),
+                user_id,
+                conversation_id: conversation_id.to_owned(),
+            })
+    }
+
+    /// Report a run that failed before its turn could start.
+    pub(crate) async fn notify_prepare_failure(&self, job: &CronJob, result: &ExecutionResult) {
+        if !matches!(result, ExecutionResult::Error { .. }) {
+            return;
+        }
+        if let Some(target) = self.resolve_push_target(job.conversation_id.trim()).await {
+            self.push_result(job, target, now_ms(), result).await;
+        }
+    }
+
+    async fn push_result(&self, job: &CronJob, target: PushTarget, started_at: i64, result: &ExecutionResult) {
+        let text = match result {
+            ExecutionResult::Success { .. } => {
+                let segments = match load_reply_segments(
+                    self.conversation_repo.as_ref(),
+                    &target.user_id,
+                    &target.conversation_id,
+                    started_at,
+                )
+                .await
+                {
+                    Ok(segments) => segments,
+                    Err(error) => {
+                        warn!(job_id = %job.id, error = %error, "Failed to load cron reply for channel push");
+                        return;
+                    }
+                };
+                pushable_reply(&segments)
+            }
+            // A polling job that keeps failing would repeat the same notice on
+            // every tick, so only the first failure in a row is pushed.
+            ExecutionResult::Error { message } if job.last_status != Some(JobStatus::Error) => {
+                Some(failure_notice(&job.name, message))
+            }
+            ExecutionResult::Error { .. } | ExecutionResult::Retrying { .. } | ExecutionResult::Skipped => None,
+        };
+        let Some(text) = text else {
+            info!(
+                job_id = %job.id,
+                conversation_id = %target.conversation_id,
+                "Cron run has nothing to push to the channel"
+            );
+            return;
+        };
+
+        // Detached so a slow upload cannot delay the job's status and schedule.
+        tokio::spawn(async move {
+            target
+                .notifier
+                .notify(&target.user_id, &target.conversation_id, &text)
+                .await;
+        });
+    }
+
+    async fn dispatch_turn(
+        &self,
+        job: &CronJob,
+        conversation_id: &str,
+        saved_skill: Option<&SavedSkillContext>,
+        retry_on_busy: bool,
+        push_to_channel: bool,
+    ) -> ExecutionResult {
         match self.get_conversation_row(conversation_id).await {
             Ok(Some(_)) => {}
             Ok(None) => {
@@ -708,7 +819,10 @@ impl JobExecutor {
             }
         };
 
-        let prompt = build_prompt(job, saved_skill);
+        let mut prompt = build_prompt(job, saved_skill);
+        if push_to_channel {
+            prompt = append_push_rules(&prompt);
+        }
         let user_id = match self.resolve_target_conversation_user_id(conversation_id).await {
             Ok(user_id) => user_id,
             Err(e) => {

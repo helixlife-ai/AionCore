@@ -23,6 +23,7 @@ use crate::events::CronEventEmitter;
 
 use crate::error::CronError;
 use crate::executor::{ExecutionResult, JobExecutor, PreparedRunNow, RETRY_INTERVAL_MS};
+use crate::result_notifier::CronResultNotifier;
 use crate::scheduler::{
     CronScheduler, compute_next_run, compute_next_run_after_occurrence, validate_schedule, validate_timezone,
 };
@@ -90,6 +91,11 @@ impl CronService {
             data_dir: deps.data_dir,
             instance_id: generate_prefixed_id("cron-owner"),
         }
+    }
+
+    /// Attach the external-chat notifier once the channel stack exists.
+    pub fn set_result_notifier(&self, notifier: Arc<dyn CronResultNotifier>) {
+        self.executor.set_result_notifier(notifier);
     }
 
     // -----------------------------------------------------------------------
@@ -697,6 +703,7 @@ impl CronService {
             Ok(prepared) => prepared,
             Err(result) => {
                 heartbeat.abort();
+                self.executor.notify_prepare_failure(&job, &result).await;
                 self.handle_execution_result(job, scheduled_at, result).await;
                 return;
             }

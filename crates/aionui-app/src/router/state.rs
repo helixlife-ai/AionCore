@@ -11,7 +11,7 @@ use aionui_assistant::{
     AssistantAgentCatalogPort, AssistantError, AssistantRouterState, AssistantService, BuiltinAssistantRegistry,
 };
 use aionui_auth::extract_token_from_ws_headers;
-use aionui_channel::ChannelRouterState;
+use aionui_channel::{ChannelRouterState, proactive::ProactiveChannelDelivery};
 use aionui_common::AgentKillReason;
 use aionui_conversation::{ConversationRouterState, ConversationService};
 use aionui_cron::{CronEventEmitter, CronRouterState, service::CronServiceDeps};
@@ -55,6 +55,7 @@ use aionui_team::{
 };
 
 use crate::config::{IdentityMode, derive_encryption_key};
+use crate::router::cron_channel_notifier::CronChannelNotifier;
 use crate::router::team_capability_resolver::TeamCapabilityResolver;
 use crate::router::team_conversation_adapters::TeamConversationAdapters;
 use crate::services::AppServices;
@@ -270,6 +271,12 @@ pub async fn build_module_states(
         Some(generated_assistant_materializer),
     )
     .await;
+    cron.cron_service
+        .set_result_notifier(Arc::new(CronChannelNotifier::new(ProactiveChannelDelivery::new(
+            services.conversation_service.conversation_repo().clone(),
+            channel_state.repo.clone(),
+            channel_state.manager.clone(),
+        ))));
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: channel state built");
 
     let backend_binary_path = services.backend_binary_path();

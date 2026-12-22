@@ -77,6 +77,11 @@ impl ChannelStreamRelay {
         Self { config, sender }
     }
 
+    /// Deliver a reply that is already complete, outside any live stream.
+    pub async fn deliver_reply(&self, raw_text: &str) {
+        self.deliver_final(raw_text, None).await;
+    }
+
     /// Deliver one finished assistant reply.
     ///
     /// The reply may carry `[AIONUI_CHANNEL_SEND]` blocks; those are stripped
