@@ -410,3 +410,301 @@ async fn relay_handles_channel_closed() {
     assert!(!edits.is_empty());
     assert!(edits.last().unwrap().text.as_deref().unwrap().contains("partial"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn weixin_delivers_all_files_in_large_batch() {
+    let dir = std::env::temp_dir().join(format!("aionui-weixin-batch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut reply = String::from("Sending 15 files:\n");
+    for i in 0..15 {
+        let name = format!("report-{i:02}.docx");
+        std::fs::write(dir.join(&name), format!("doc-{i}")).unwrap();
+        reply.push_str(&format!(
+            "\n[AIONUI_CHANNEL_SEND]\n{{\"type\":\"file\",\"path\":\"./{name}\",\"fileName\":\"{name}\",\"caption\":\"Report {i}\"}}\n[/AIONUI_CHANNEL_SEND]\n"
+        ));
+    }
+
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: Some(dir.to_string_lossy().into_owned()),
+        },
+        recorder.clone(),
+    );
+
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData { content: reply }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    let files: Vec<_> = sends
+        .iter()
+        .filter(|m| m.message_type == OutgoingMessageType::File)
+        .collect();
+    assert_eq!(files.len(), 15, "all 15 files must be delivered");
+    for (i, msg) in files.iter().enumerate() {
+        assert_eq!(msg.file_name.as_deref(), Some(format!("report-{i:02}.docx").as_str()));
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+struct FailingMediaSender {
+    fail_file_name: String,
+    fail_with_not_ready: bool,
+    sends: std::sync::Mutex<Vec<aionui_channel::types::UnifiedOutgoingMessage>>,
+}
+
+#[async_trait::async_trait]
+impl aionui_channel::stream_relay::ChannelSender for FailingMediaSender {
+    async fn send_message(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        message: aionui_channel::types::UnifiedOutgoingMessage,
+    ) -> Result<String, aionui_channel::error::ChannelError> {
+        let is_target = message.file_name.as_deref() == Some(self.fail_file_name.as_str());
+        self.sends.lock().unwrap().push(message);
+        if is_target {
+            if self.fail_with_not_ready {
+                return Err(aionui_channel::error::ChannelError::PeerSessionNotReady(
+                    "not ready".into(),
+                ));
+            }
+            return Err(aionui_channel::error::ChannelError::MessageSendFailed(
+                "CDN upload timed out".into(),
+            ));
+        }
+        Ok("ok".into())
+    }
+
+    async fn edit_message(
+        &self,
+        _owner_user_id: &str,
+        _plugin_id: &str,
+        _chat_id: &str,
+        _message_id: &str,
+        _message: aionui_channel::types::UnifiedOutgoingMessage,
+    ) -> Result<(), aionui_channel::error::ChannelError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_continues_sending_and_reports_failed_media() {
+    let dir = std::env::temp_dir().join(format!("aionui-weixin-partial-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.docx", "b.docx", "c.docx"] {
+        std::fs::write(dir.join(name), b"data").unwrap();
+    }
+
+    let sender = Arc::new(FailingMediaSender {
+        fail_file_name: "b.docx".into(),
+        fail_with_not_ready: false,
+        sends: std::sync::Mutex::new(Vec::new()),
+    });
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: Some(dir.to_string_lossy().into_owned()),
+        },
+        sender.clone(),
+    );
+
+    let reply = "Batch:\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"a.docx\"}\n[/AIONUI_CHANNEL_SEND]\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"b.docx\"}\n[/AIONUI_CHANNEL_SEND]\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"c.docx\"}\n[/AIONUI_CHANNEL_SEND]";
+
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData { content: reply.into() }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    relay.run(rx).await;
+
+    let sends = sender.sends.lock().unwrap();
+    let file_names: Vec<_> = sends
+        .iter()
+        .filter(|m| m.message_type == OutgoingMessageType::File)
+        .filter_map(|m| m.file_name.as_deref())
+        .collect();
+    assert_eq!(file_names, vec!["a.docx", "b.docx", "c.docx"]);
+    assert!(
+        sends.iter().any(|m| {
+            m.text
+                .as_deref()
+                .is_some_and(|t| t.contains("b.docx") && t.contains("CDN upload timed out"))
+        }),
+        "user must be notified about the failed file"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_does_not_spam_error_notice_when_peer_session_not_ready() {
+    let dir = std::env::temp_dir().join(format!("aionui-weixin-not-ready-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.docx", "b.docx", "c.docx"] {
+        std::fs::write(dir.join(name), b"data").unwrap();
+    }
+
+    let sender = Arc::new(FailingMediaSender {
+        fail_file_name: "b.docx".into(),
+        fail_with_not_ready: true,
+        sends: std::sync::Mutex::new(Vec::new()),
+    });
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: Some(dir.to_string_lossy().into_owned()),
+        },
+        sender.clone(),
+    );
+
+    let reply = "Batch:\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"a.docx\"}\n[/AIONUI_CHANNEL_SEND]\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"b.docx\"}\n[/AIONUI_CHANNEL_SEND]\n\
+        [AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"c.docx\"}\n[/AIONUI_CHANNEL_SEND]";
+
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData { content: reply.into() }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    relay.run(rx).await;
+
+    let sends = sender.sends.lock().unwrap();
+    let file_names: Vec<_> = sends
+        .iter()
+        .filter(|m| m.message_type == OutgoingMessageType::File)
+        .filter_map(|m| m.file_name.as_deref())
+        .collect();
+    assert_eq!(file_names, vec!["a.docx", "b.docx", "c.docx"]);
+    assert!(
+        !sends
+            .iter()
+            .any(|m| m.text.as_deref().is_some_and(|t| t.contains("Couldn't send"))),
+        "queued PeerSessionNotReady items must not emit an error notice"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn weixin_delivers_channel_send_media_on_stream_closed() {
+    let dir = std::env::temp_dir().join(format!("aionui-weixin-closed-media-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("out.docx"), b"doc").unwrap();
+
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: Some(dir.to_string_lossy().into_owned()),
+        },
+        recorder.clone(),
+    );
+
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Done.\n[AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"out.docx\"}\n[/AIONUI_CHANNEL_SEND]"
+            .into(),
+    }))
+    .unwrap();
+    drop(tx);
+
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    assert!(
+        sends
+            .iter()
+            .any(|m| m.message_type == OutgoingMessageType::File && m.file_name.as_deref() == Some("out.docx")),
+        "stream close without Finish must still deliver [AIONUI_CHANNEL_SEND] files"
+    );
+    assert!(
+        !sends
+            .iter()
+            .any(|m| m.text.as_deref().is_some_and(|t| t.contains("AIONUI_CHANNEL_SEND"))),
+        "protocol markers must not leak on stream close"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn weixin_delivers_channel_send_media_before_tool_call() {
+    let dir = std::env::temp_dir().join(format!("aionui-weixin-tool-media-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("part1.docx"), b"doc").unwrap();
+
+    let recorder = Arc::new(MessageRecorder::new());
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: Some(dir.to_string_lossy().into_owned()),
+        },
+        recorder.clone(),
+    );
+
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Batch 1:\n[AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"part1.docx\"}\n[/AIONUI_CHANNEL_SEND]"
+            .into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        call_id: "c1".into(),
+        name: "bash".into(),
+        args: serde_json::Value::Null,
+        status: ToolCallStatus::Running,
+        description: None,
+        parent_call_id: None,
+        input: None,
+        output: None,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    assert!(
+        sends
+            .iter()
+            .any(|m| m.message_type == OutgoingMessageType::File && m.file_name.as_deref() == Some("part1.docx")),
+        "tool-call flush must deliver completed [AIONUI_CHANNEL_SEND] blocks"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}

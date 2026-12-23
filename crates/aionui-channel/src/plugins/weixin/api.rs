@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::constants::{WEIXIN_API_TIMEOUT, WEIXIN_POLL_TIMEOUT};
+use crate::constants::{WEIXIN_API_TIMEOUT, WEIXIN_MEDIA_TIMEOUT, WEIXIN_POLL_TIMEOUT};
 use crate::error::ChannelError;
 
 use super::types::{
@@ -408,12 +408,15 @@ impl WeixinApi {
         let mut last_error: Option<ChannelError> = None;
 
         for attempt in 1..=CDN_UPLOAD_MAX_ATTEMPTS {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_millis((attempt as u64 - 1) * 500)).await;
+            }
             let result = self
                 .client
                 .post(&url)
                 .header("Content-Type", "application/octet-stream")
                 .body(ciphertext.clone())
-                .timeout(WEIXIN_API_TIMEOUT)
+                .timeout(WEIXIN_MEDIA_TIMEOUT)
                 .send()
                 .await;
 
@@ -476,7 +479,7 @@ impl WeixinApi {
         let resp = self
             .client
             .get(&url)
-            .timeout(WEIXIN_API_TIMEOUT)
+            .timeout(WEIXIN_MEDIA_TIMEOUT)
             .send()
             .await
             .map_err(|e| ChannelError::PlatformApi(format!("WeChat CDN download failed: {e}")))?;
