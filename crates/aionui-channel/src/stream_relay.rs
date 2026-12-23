@@ -94,10 +94,11 @@ impl ChannelStreamRelay {
         let (accepted, rejected) = if extract.actions.is_empty() {
             (Vec::new(), Vec::new())
         } else {
+            let extra_roots = default_media_allowed_roots();
             crate::channel_send_protocol::resolve_channel_send_media(
                 extract.actions,
                 self.config.workspace.as_deref().map(std::path::Path::new),
-                &[],
+                &extra_roots,
             )
         };
 
@@ -497,6 +498,24 @@ impl ChannelStreamRelay {
     }
 }
 
+/// Extra directories allowed for `[AIONUI_CHANNEL_SEND]` media beyond the
+/// conversation's own workspace.
+///
+/// Honors `AIONUI_FS_ROOT` (e.g. `/agent_hub` in container deployments) so
+/// files saved into the user's shared document root can be delivered back to
+/// IM channels without widening the allowlist to internal data directories.
+fn default_media_allowed_roots() -> Vec<std::path::PathBuf> {
+    allowed_roots_from_fs_root(std::env::var("AIONUI_FS_ROOT").ok().as_deref())
+}
+
+fn allowed_roots_from_fs_root(fs_root: Option<&str>) -> Vec<std::path::PathBuf> {
+    fs_root
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|path| vec![std::path::PathBuf::from(path)])
+        .unwrap_or_default()
+}
+
 /// WeChat / WeCom channels cannot edit messages in place — each reply must be
 /// a new send. The relay uses this predicate to flush pending assistant text
 /// before rendering silent/non-text events (tool calls etc.) to avoid either
@@ -616,5 +635,83 @@ impl ChannelSender for MessageRecorder {
     ) -> Result<(), ChannelError> {
         self.edits.lock().unwrap().push(message);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channel_send_protocol::{
+        ChannelMediaKind, ChannelMediaRejectReason, ChannelMediaRequest, resolve_channel_send_media,
+    };
+
+    #[test]
+    fn allowed_roots_from_fs_root_parses_non_empty_path() {
+        assert!(allowed_roots_from_fs_root(None).is_empty());
+        assert!(allowed_roots_from_fs_root(Some("   ")).is_empty());
+        assert_eq!(
+            allowed_roots_from_fs_root(Some(" /agent_hub ")),
+            vec![std::path::PathBuf::from("/agent_hub")]
+        );
+    }
+
+    #[test]
+    fn fs_root_allows_shared_files_while_blocking_outside_and_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "aionui-fs-root-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let workspace = base.join("conversations").join("claude-temp-1");
+        let fs_root = base.join("agent_hub");
+        let shared_dir = fs_root.join("studio 原版");
+        let outside_dir = base.join("data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&shared_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let shared_file = shared_dir.join("report.docx");
+        let secret_file = outside_dir.join("aionui-backend.db");
+        std::fs::write(&shared_file, b"docx").unwrap();
+        std::fs::write(&secret_file, b"db").unwrap();
+
+        let extra_roots = allowed_roots_from_fs_root(Some(fs_root.to_str().unwrap()));
+        let traversal_path = shared_dir.join("..").join("..").join("data").join("aionui-backend.db");
+
+        let (accepted, rejected) = resolve_channel_send_media(
+            vec![
+                ChannelMediaRequest {
+                    kind: ChannelMediaKind::File,
+                    path: shared_file.to_string_lossy().into_owned(),
+                    file_name: Some("report.docx".into()),
+                    caption: None,
+                },
+                ChannelMediaRequest {
+                    kind: ChannelMediaKind::File,
+                    path: secret_file.to_string_lossy().into_owned(),
+                    file_name: Some("aionui-backend.db".into()),
+                    caption: None,
+                },
+                ChannelMediaRequest {
+                    kind: ChannelMediaKind::File,
+                    path: traversal_path.to_string_lossy().into_owned(),
+                    file_name: Some("escape.db".into()),
+                    caption: None,
+                },
+            ],
+            Some(workspace.as_path()),
+            &extra_roots,
+        );
+
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].file_name, "report.docx");
+        assert_eq!(rejected.len(), 2);
+        assert_eq!(rejected[0].reason, ChannelMediaRejectReason::OutsideAllowed);
+        assert_eq!(rejected[1].reason, ChannelMediaRejectReason::OutsideAllowed);
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
