@@ -41,7 +41,7 @@ Append one or more protocol blocks at the end of the final reply:
 ## Rules
 
 - `type` must be `image` or `file`.
-- `path` must point to a real local file that already exists.
+- `path` must point to a real local file that already exists. Before sending multiple files, verify exact filenames on disk (e.g. `ls`) so every `path` matches an existing file.
 - Use relative paths when the file is inside the workspace.
 - `fileName` is optional for `file`.
 - `caption` is optional.

@@ -17,7 +17,11 @@ use super::api::WeixinApi;
 
 /// Maximum number of outbound operations kept per chat while the peer session
 /// refuses to accept them.
-pub(super) const PENDING_OUTBOUND_MAX: usize = 16;
+///
+/// Each file with a caption uses two operations (caption text + media upload),
+/// so 128 accommodates up to 64 captioned files without silently dropping early
+/// files during a large batch transfer.
+pub(super) const PENDING_OUTBOUND_MAX: usize = 128;
 
 /// The operations that did not reach the peer, plus the failure that stopped
 /// them.
@@ -157,7 +161,16 @@ where
         }
     }
     if !failed.is_empty() {
-        pending.insert(chat_id.to_owned(), failed);
+        // Prepend remaining failed sends ahead of any new sends that arrived
+        // while this flush was awaiting I/O, preserving delivery order.
+        let mut entry = pending.entry(chat_id.to_owned()).or_default();
+        let newly_queued = std::mem::take(&mut *entry);
+        entry.extend(failed);
+        entry.extend(newly_queued);
+        if entry.len() > PENDING_OUTBOUND_MAX {
+            let excess = entry.len() - PENDING_OUTBOUND_MAX;
+            entry.drain(0..excess);
+        }
     }
     delivered
 }
@@ -304,5 +317,50 @@ mod tests {
         let pending: DashMap<String, Vec<PendingSend>> = DashMap::new();
         let delivered = flush_pending_outbound(&pending, "chat", |_message| async { Ok::<(), ChannelError>(()) }).await;
         assert_eq!(delivered, 0);
+    }
+
+    #[test]
+    fn queue_outbound_holds_large_multi_file_batch_without_dropping() {
+        let pending: DashMap<String, Vec<PendingSend>> = DashMap::new();
+        // 25 captioned files = 50 operations; none should be dropped.
+        for i in 0..25 {
+            queue_outbound(
+                &pending,
+                "chat",
+                vec![
+                    PendingSend::Text(format!("caption-{i}")),
+                    PendingSend::Media {
+                        path: format!("/tmp/file-{i}.docx"),
+                        file_name: format!("file-{i}.docx"),
+                    },
+                ],
+            );
+        }
+        let queued = pending.get("chat").expect("the queue exists");
+        assert_eq!(queued.len(), 50);
+        assert_eq!(queued[0], PendingSend::Text("caption-0".into()));
+    }
+
+    #[tokio::test]
+    async fn flush_pending_outbound_preserves_items_queued_during_flush() {
+        let pending: DashMap<String, Vec<PendingSend>> = DashMap::new();
+        queue_outbound(&pending, "chat", vec![PendingSend::Text("first".into())]);
+
+        let delivered = flush_pending_outbound(&pending, "chat", |_send| {
+            // Simulate another send arriving while the flush is in flight.
+            queue_outbound(&pending, "chat", vec![PendingSend::Text("arrived-later".into())]);
+            async { Err::<(), ChannelError>(ChannelError::PeerSessionNotReady("not ready".into())) }
+        })
+        .await;
+
+        assert_eq!(delivered, 0);
+        let queued = pending.get("chat").expect("both old and new items stay queued");
+        assert_eq!(
+            queued.as_slice(),
+            &[
+                PendingSend::Text("first".into()),
+                PendingSend::Text("arrived-later".into()),
+            ]
+        );
     }
 }

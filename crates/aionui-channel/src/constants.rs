@@ -105,8 +105,15 @@ pub const WEIXIN_MAX_BACKOFF: Duration = Duration::from_secs(600);
 /// Long-polling timeout for WeChat getupdates (matches iLink API).
 pub const WEIXIN_POLL_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Timeout for non-polling WeChat API calls.
+/// Timeout for non-polling WeChat API calls (JSON metadata / sendmessage).
 pub const WEIXIN_API_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Timeout for WeChat CDN media upload and download calls (files up to 200 MiB).
+pub const WEIXIN_MEDIA_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Gentle pacing delay between consecutive media sends on WeChat to avoid
+/// triggering platform-side rate limits during multi-file bursts.
+pub const WEIXIN_MEDIA_SEND_PACING: Duration = Duration::from_millis(300);
 
 /// Time window in which a WeChat message id is treated as already handled.
 ///
@@ -207,6 +214,8 @@ mod tests {
         assert_eq!(WEIXIN_MAX_FILE_SIZE, 200 * 1024 * 1024);
         assert_eq!(WEIXIN_POLL_TIMEOUT, Duration::from_secs(35));
         assert_eq!(WEIXIN_API_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(WEIXIN_MEDIA_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(WEIXIN_MEDIA_SEND_PACING, Duration::from_millis(300));
         assert_eq!(WEIXIN_MAX_BACKOFF, Duration::from_secs(600));
         assert_eq!(WEIXIN_MESSAGE_DEDUP_TTL, Duration::from_secs(86400));
     }

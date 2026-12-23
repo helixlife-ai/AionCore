@@ -143,9 +143,23 @@ impl ChannelStreamRelay {
             }
         }
 
-        for media in accepted {
+        let total_media = accepted.len();
+        let mut sent_count = 0usize;
+        let mut queued_count = 0usize;
+        let mut failed_files: Vec<(String, String)> = Vec::new();
+
+        for (idx, media) in accepted.into_iter().enumerate() {
+            // Pace consecutive media uploads on WeChat so large multi-file
+            // batches don't burst-flood the iLink API. Skip the sleep once the
+            // peer session is already parked (remaining items queue locally).
+            if idx > 0 && queued_count == 0 && is_weixin_platform(self.config.platform) {
+                tokio::time::sleep(crate::constants::WEIXIN_MEDIA_SEND_PACING).await;
+            }
+
+            let file_name = media.file_name.clone();
+            let file_path = media.path.clone();
             let message = build_media_message(&media);
-            if let Err(e) = self
+            match self
                 .sender
                 .send_message(
                     &self.config.owner_user_id,
@@ -155,7 +169,57 @@ impl ChannelStreamRelay {
                 )
                 .await
             {
-                warn!(error = %e, file = %media.path.display(), "channel media send failed");
+                Ok(_) => {
+                    sent_count += 1;
+                }
+                Err(e) if e.is_peer_session_not_ready() => {
+                    queued_count += 1;
+                    if queued_count == 1 {
+                        warn!(
+                            error = %e,
+                            file = %file_path.display(),
+                            "channel media send deferred: peer session not ready"
+                        );
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, file = %file_path.display(), "channel media send failed");
+                    failed_files.push((file_name, e.to_string()));
+                }
+            }
+        }
+
+        if total_media > 0 {
+            info!(
+                plugin_id = %self.config.plugin_id,
+                chat_id = %self.config.chat_id,
+                total = total_media,
+                sent = sent_count,
+                queued = queued_count,
+                failed = failed_files.len(),
+                "channel media delivery finished"
+            );
+        }
+
+        if !failed_files.is_empty() && queued_count == 0 {
+            let notice = failed_files
+                .iter()
+                .map(|(name, reason)| format!("\u{26a0}\u{fe0f} Couldn't send {name}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let formatted_notice = format_text_for_platform(&notice, self.config.platform);
+            let notice_msg = ChannelMessageService::build_streaming_message(&formatted_notice);
+            if let Err(e) = self
+                .sender
+                .send_message(
+                    &self.config.owner_user_id,
+                    &self.config.plugin_id,
+                    &self.config.chat_id,
+                    notice_msg,
+                )
+                .await
+            {
+                warn!(error = %e, "failed to send media failure notice");
             }
         }
     }
@@ -215,19 +279,25 @@ impl ChannelStreamRelay {
                     }
                     Some(StreamAction::Thinking(_)) => {}
                     Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
-                        if let Err(e) = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                flush_msg,
-                            )
-                            .await
+                        if text_buffer.contains(crate::channel_send_protocol::CHANNEL_SEND_START)
+                            && text_buffer.contains(crate::channel_send_protocol::CHANNEL_SEND_END)
                         {
-                            warn!(error = %e, "failed to send the partial reply");
+                            self.deliver_final(&text_buffer, None).await;
+                        } else {
+                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                            let flush_msg = ChannelMessageService::build_streaming_message(&formatted);
+                            if let Err(e) = self
+                                .sender
+                                .send_message(
+                                    &self.config.owner_user_id,
+                                    &self.config.plugin_id,
+                                    &self.config.chat_id,
+                                    flush_msg,
+                                )
+                                .await
+                            {
+                                warn!(error = %e, "failed to send the partial reply");
+                            }
                         }
                         text_buffer.clear();
                         has_content = false;
@@ -277,20 +347,7 @@ impl ChannelStreamRelay {
                 },
                 Err(broadcast::error::RecvError::Closed) => {
                     if has_content && !text_buffer.trim().is_empty() {
-                        let formatted = format_text_for_platform(&text_buffer, self.config.platform);
-                        let final_msg = ChannelMessageService::build_final_message(&formatted);
-                        if let Err(e) = self
-                            .sender
-                            .send_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                final_msg,
-                            )
-                            .await
-                        {
-                            warn!(error = %e, "failed to send the final reply");
-                        }
+                        self.deliver_final(&text_buffer, None).await;
                     }
                     break;
                 }

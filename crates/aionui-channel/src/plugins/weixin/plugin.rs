@@ -207,6 +207,22 @@ impl ChannelPlugin for WeixinPlugin {
         let context_token = self.context_tokens.get(chat_id).map(|v| v.clone());
 
         let plan = plan_outbound(&message)?;
+
+        // If earlier sends for this chat are already parked because the peer
+        // session was not ready, append directly to the queue rather than
+        // hitting the API out of order and deepening the platform send penalty.
+        if self
+            .pending_outbound
+            .get(chat_id)
+            .is_some_and(|queued| !queued.is_empty())
+        {
+            queue_outbound(&self.pending_outbound, chat_id, plan);
+            warn!(chat_id = %chat_id, "WeChat session still has queued replies; appended to pending queue");
+            return Err(ChannelError::PeerSessionNotReady(
+                "微信会话未就绪，本次回复已排队；请在微信中给机器人发一条消息，机器人会立即补发。".to_owned(),
+            ));
+        }
+
         match deliver_plan(api, chat_id, plan, context_token.as_deref()).await {
             Ok(()) => Ok(String::new()),
             // The peer session is not ready. Park the reply instead of
@@ -805,6 +821,54 @@ mod tests {
         let result = plugin.initialize(config, callbacks).await;
         assert!(result.is_err());
         assert_eq!(plugin.status(), PluginStatus::Error);
+    }
+
+    #[tokio::test]
+    async fn send_message_appends_to_queue_when_pending_outbound_is_non_empty() {
+        let mut plugin = WeixinPlugin::new();
+        plugin.api = Some(Arc::new(WeixinApi::new(
+            Client::new(),
+            "http://127.0.0.1:1",
+            "tok_test",
+        )));
+        queue_outbound(
+            &plugin.pending_outbound,
+            "chat_1",
+            vec![PendingSend::Text("first".into())],
+        );
+
+        let msg = UnifiedOutgoingMessage {
+            message_type: crate::types::OutgoingMessageType::File,
+            text: Some("Report 2".into()),
+            parse_mode: None,
+            buttons: None,
+            keyboard: None,
+            image_url: None,
+            file_url: Some("/tmp/report2.docx".into()),
+            file_name: Some("report2.docx".into()),
+            media_actions: None,
+            reply_to_message_id: None,
+            silent: None,
+        };
+
+        let err = plugin
+            .send_message("chat_1", msg)
+            .await
+            .expect_err("should short-circuit to PeerSessionNotReady");
+        assert!(err.is_peer_session_not_ready());
+
+        let queued = plugin.pending_outbound.get("chat_1").expect("queue exists");
+        assert_eq!(
+            queued.as_slice(),
+            &[
+                PendingSend::Text("first".into()),
+                PendingSend::Text("Report 2".into()),
+                PendingSend::Media {
+                    path: "/tmp/report2.docx".into(),
+                    file_name: "report2.docx".into(),
+                },
+            ]
+        );
     }
 
     fn make_text_item(text: &str) -> WeixinRawItem {
