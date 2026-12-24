@@ -72,8 +72,7 @@ impl ChannelMessageService {
             }
         };
 
-        if platform == PluginType::Weixin
-            && files.is_empty()
+        if files.is_empty()
             && !text.trim().is_empty()
             && let Some(agent) = self.task_manager.get_task(&conversation_id)
             && let Some(ask) = agent.get_confirmations().into_iter().find(|c| c.questions.is_some())
@@ -296,8 +295,7 @@ impl ChannelMessageService {
             | AgentStreamEvent::Plan(_)
             | AgentStreamEvent::Permission(_)
             | AgentStreamEvent::AcpPermission(_)
-            // IM channels have no interactive question card; the ask stays
-            // pending in the app UI (same treatment as Permission).
+            // Handled directly by ChannelStreamRelay before process_stream_event.
             | AgentStreamEvent::Ask(_)
             | AgentStreamEvent::AcpToolCall(_)
             | AgentStreamEvent::AvailableCommands(_)

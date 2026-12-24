@@ -247,24 +247,8 @@ impl ChannelStreamRelay {
         loop {
             match rx.recv().await {
                 Ok(AgentStreamEvent::Ask(payload)) => {
-                    if let Some(questions) = payload["questions"].as_array() {
-                        let prompt = if questions.len() == 1 {
-                            let q = &questions[0];
-                            let labels: Vec<_> = q["options"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|o| o["label"].as_str())
-                                .collect();
-                            format!(
-                                "{}\n{}\n请直接回复你的选择或要求。",
-                                q["question"].as_str().unwrap_or("请选择处理方式"),
-                                labels.join(" / ")
-                            )
-                        } else {
-                            "请在 Studio 中提交这一组问题，再继续对话。".to_owned()
-                        };
-                        if let Err(e) = self
+                    if let Some(prompt) = format_ask_prompt(&payload)
+                        && let Err(e) = self
                             .sender
                             .send_message(
                                 &self.config.owner_user_id,
@@ -273,9 +257,8 @@ impl ChannelStreamRelay {
                                 ChannelMessageService::build_streaming_message(&prompt),
                             )
                             .await
-                        {
-                            warn!(error = %e, "failed to send the question prompt");
-                        }
+                    {
+                        warn!(error = %e, "failed to send the question prompt");
                     }
                 }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
@@ -392,12 +375,108 @@ impl ChannelStreamRelay {
             }
         };
 
+        let mut active_msg_id = Some(thinking_msg_id);
         let mut text_buffer = String::new();
         let mut last_edit = Instant::now() - throttle;
         let mut has_content = false;
 
         loop {
             match rx.recv().await {
+                Ok(AgentStreamEvent::Ask(payload)) => {
+                    if let Some(prompt) = format_ask_prompt(&payload) {
+                        let prompt_msg = ChannelMessageService::build_streaming_message(&prompt);
+                        if has_content && !text_buffer.trim().is_empty() {
+                            let formatted = format_text_for_platform(&text_buffer, self.config.platform);
+                            let text_msg = ChannelMessageService::build_streaming_message(&formatted);
+                            match active_msg_id.take() {
+                                Some(msg_id) => {
+                                    if let Err(e) = self
+                                        .sender
+                                        .edit_message(
+                                            &self.config.owner_user_id,
+                                            &self.config.plugin_id,
+                                            &self.config.chat_id,
+                                            &msg_id,
+                                            text_msg,
+                                        )
+                                        .await
+                                    {
+                                        warn!(error = %e, "failed to flush pre-ask text");
+                                    }
+                                }
+                                None => {
+                                    if let Err(e) = self
+                                        .sender
+                                        .send_message(
+                                            &self.config.owner_user_id,
+                                            &self.config.plugin_id,
+                                            &self.config.chat_id,
+                                            text_msg,
+                                        )
+                                        .await
+                                    {
+                                        warn!(error = %e, "failed to send pre-ask text");
+                                    }
+                                }
+                            }
+                            text_buffer.clear();
+                            has_content = false;
+                            if let Err(e) = self
+                                .sender
+                                .send_message(
+                                    &self.config.owner_user_id,
+                                    &self.config.plugin_id,
+                                    &self.config.chat_id,
+                                    prompt_msg,
+                                )
+                                .await
+                            {
+                                warn!(error = %e, "failed to send the question prompt");
+                            }
+                        } else if let Some(msg_id) = active_msg_id.take() {
+                            if let Err(e) = self
+                                .sender
+                                .edit_message(
+                                    &self.config.owner_user_id,
+                                    &self.config.plugin_id,
+                                    &self.config.chat_id,
+                                    &msg_id,
+                                    prompt_msg.clone(),
+                                )
+                                .await
+                            {
+                                warn!(
+                                    error = %e,
+                                    "failed to edit placeholder with question prompt; falling back to send"
+                                );
+                                if let Err(send_err) = self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        prompt_msg,
+                                    )
+                                    .await
+                                {
+                                    warn!(error = %send_err, "failed to send the question prompt");
+                                }
+                            }
+                        } else if let Err(e) = self
+                            .sender
+                            .send_message(
+                                &self.config.owner_user_id,
+                                &self.config.plugin_id,
+                                &self.config.chat_id,
+                                prompt_msg,
+                            )
+                            .await
+                        {
+                            warn!(error = %e, "failed to send the question prompt");
+                        }
+                        last_edit = Instant::now() - throttle;
+                    }
+                }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
                     Some(StreamAction::AppendText(chunk)) => {
                         text_buffer.push_str(&chunk);
@@ -405,35 +484,72 @@ impl ChannelStreamRelay {
                         if last_edit.elapsed() >= throttle {
                             let formatted = format_text_for_platform(&text_buffer, self.config.platform);
                             let msg = ChannelMessageService::build_streaming_message(&formatted);
-                            let _ = self
-                                .sender
-                                .edit_message(
-                                    &self.config.owner_user_id,
-                                    &self.config.plugin_id,
-                                    &self.config.chat_id,
-                                    &thinking_msg_id,
-                                    msg,
-                                )
-                                .await;
+                            match active_msg_id.as_deref() {
+                                Some(msg_id) => {
+                                    let _ = self
+                                        .sender
+                                        .edit_message(
+                                            &self.config.owner_user_id,
+                                            &self.config.plugin_id,
+                                            &self.config.chat_id,
+                                            msg_id,
+                                            msg,
+                                        )
+                                        .await;
+                                }
+                                None => {
+                                    if let Ok(new_id) = self
+                                        .sender
+                                        .send_message(
+                                            &self.config.owner_user_id,
+                                            &self.config.plugin_id,
+                                            &self.config.chat_id,
+                                            msg,
+                                        )
+                                        .await
+                                    {
+                                        active_msg_id = Some(new_id);
+                                    }
+                                }
+                            }
                             last_edit = Instant::now();
                         }
                     }
                     Some(StreamAction::Thinking(_)) => {}
                     Some(StreamAction::ToolCall { name, .. }) => {
                         let msg = ChannelMessageService::build_streaming_message(&format!("\u{23f3} {name}..."));
-                        let _ = self
-                            .sender
-                            .edit_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                &thinking_msg_id,
-                                msg,
-                            )
-                            .await;
+                        match active_msg_id.as_deref() {
+                            Some(msg_id) => {
+                                let _ = self
+                                    .sender
+                                    .edit_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        msg_id,
+                                        msg,
+                                    )
+                                    .await;
+                            }
+                            None => {
+                                if let Ok(new_id) = self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        msg,
+                                    )
+                                    .await
+                                {
+                                    active_msg_id = Some(new_id);
+                                }
+                            }
+                        }
                     }
                     Some(StreamAction::Finish) => {
-                        self.send_final_edit(&text_buffer, has_content, &thinking_msg_id).await;
+                        self.send_final_edit(&text_buffer, has_content, active_msg_id.as_deref())
+                            .await;
                         info!(
                             plugin_id = %self.config.plugin_id,
                             chat_id = %self.config.chat_id,
@@ -456,23 +572,39 @@ impl ChannelStreamRelay {
                             reply_to_message_id: None,
                             silent: None,
                         };
-                        let _ = self
-                            .sender
-                            .edit_message(
-                                &self.config.owner_user_id,
-                                &self.config.plugin_id,
-                                &self.config.chat_id,
-                                &thinking_msg_id,
-                                error_msg,
-                            )
-                            .await;
+                        match active_msg_id.as_deref() {
+                            Some(msg_id) => {
+                                let _ = self
+                                    .sender
+                                    .edit_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        msg_id,
+                                        error_msg,
+                                    )
+                                    .await;
+                            }
+                            None => {
+                                let _ = self
+                                    .sender
+                                    .send_message(
+                                        &self.config.owner_user_id,
+                                        &self.config.plugin_id,
+                                        &self.config.chat_id,
+                                        error_msg,
+                                    )
+                                    .await;
+                            }
+                        }
                         break;
                     }
                     None => {}
                 },
                 Err(broadcast::error::RecvError::Closed) => {
                     warn!("channel stream relay: broadcast closed without terminal event");
-                    self.send_final_edit(&text_buffer, has_content, &thinking_msg_id).await;
+                    self.send_final_edit(&text_buffer, has_content, active_msg_id.as_deref())
+                        .await;
                     break;
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -488,14 +620,38 @@ impl ChannelStreamRelay {
         );
     }
 
-    async fn send_final_edit(&self, text_buffer: &str, has_content: bool, msg_id: &str) {
+    async fn send_final_edit(&self, text_buffer: &str, has_content: bool, msg_id: Option<&str>) {
         if !has_content {
             return;
         }
-        // Edit the streaming placeholder into the final reply text, then send
-        // any `[AIONUI_CHANNEL_SEND]` media as follow-up messages.
-        self.deliver_final(text_buffer, Some(msg_id)).await;
+        // Edit the streaming placeholder into the final reply text (or send a
+        // fresh message if the placeholder was consumed by an Ask prompt), then
+        // send any `[AIONUI_CHANNEL_SEND]` media as follow-up messages.
+        self.deliver_final(text_buffer, msg_id).await;
     }
+}
+
+/// Format an `AgentStreamEvent::Ask` payload into a plain-text prompt shared
+/// across all IM platforms (WeChat, Lark, Telegram, DingTalk, etc.).
+fn format_ask_prompt(payload: &serde_json::Value) -> Option<String> {
+    let questions = payload["questions"].as_array()?;
+    let prompt = if questions.len() == 1 {
+        let q = &questions[0];
+        let labels: Vec<_> = q["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["label"].as_str())
+            .collect();
+        format!(
+            "{}\n{}\n请直接回复你的选择或要求。",
+            q["question"].as_str().unwrap_or("请选择处理方式"),
+            labels.join(" / ")
+        )
+    } else {
+        "请在 Studio 中提交这一组问题，再继续对话。".to_owned()
+    };
+    Some(prompt)
 }
 
 /// Extra directories allowed for `[AIONUI_CHANNEL_SEND]` media beyond the

@@ -811,3 +811,296 @@ async fn send_to_agent_omits_stream_rx_on_midturn_delivery_preventing_duplicate_
     );
     assert_eq!(sent[0].text.as_deref(), Some("hello once"));
 }
+
+type RecordedAskAnswers = Arc<Mutex<Vec<(String, Option<Vec<aionui_api_types::AskQuestionAnswer>>)>>>;
+
+struct AskPendingAgent {
+    conversation_id: String,
+    event_tx: broadcast::Sender<AgentStreamEvent>,
+    confirmations: Vec<aionui_common::Confirmation>,
+    answered: RecordedAskAnswers,
+}
+
+impl AskPendingAgent {
+    fn new(conversation_id: &str, questions: serde_json::Value, answered: RecordedAskAnswers) -> Self {
+        let (event_tx, _) = broadcast::channel(16);
+        Self {
+            conversation_id: conversation_id.to_owned(),
+            event_tx,
+            confirmations: vec![aionui_common::Confirmation {
+                id: "ask-1".into(),
+                call_id: "call-ask-1".into(),
+                title: Some("Form Input".into()),
+                action: None,
+                description: String::new(),
+                command_type: None,
+                options: vec![],
+                questions: Some(questions),
+            }],
+            answered,
+        }
+    }
+}
+
+#[async_trait]
+impl IAgentTask for AskPendingAgent {
+    fn agent_type(&self) -> AgentType {
+        AgentType::Acp
+    }
+
+    fn conversation_id(&self) -> &str {
+        &self.conversation_id
+    }
+
+    fn workspace(&self) -> &str {
+        "/tmp/aionui-channel-ask-test"
+    }
+
+    fn status(&self) -> Option<ConversationStatus> {
+        Some(ConversationStatus::Running)
+    }
+
+    fn last_activity_at(&self) -> TimestampMs {
+        0
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<AgentStreamEvent> {
+        self.event_tx.subscribe()
+    }
+
+    async fn send_message(&self, _data: SendMessageData) -> Result<(), AgentSendError> {
+        Ok(())
+    }
+
+    async fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn kill(&self, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl IMockAgent for AskPendingAgent {
+    fn get_confirmations(&self) -> Vec<aionui_common::Confirmation> {
+        self.confirmations.clone()
+    }
+
+    fn answer_ask(
+        &self,
+        request_id: &str,
+        answers: Option<Vec<aionui_api_types::AskQuestionAnswer>>,
+    ) -> Result<(), AgentError> {
+        self.answered.lock().unwrap().push((request_id.to_owned(), answers));
+        Ok(())
+    }
+}
+
+struct AskPendingTaskManager {
+    agents: Mutex<std::collections::HashMap<String, AgentInstance>>,
+}
+
+#[async_trait]
+impl IWorkerTaskManager for AskPendingTaskManager {
+    fn get_task(&self, conversation_id: &str) -> Option<AgentInstance> {
+        self.agents.lock().unwrap().get(conversation_id).cloned()
+    }
+
+    async fn get_or_build_task(
+        &self,
+        conversation_id: &str,
+        _options: BuildTaskOptions,
+    ) -> Result<AgentInstance, AgentError> {
+        self.agents
+            .lock()
+            .unwrap()
+            .get(conversation_id)
+            .cloned()
+            .ok_or_else(|| AgentError::NotFound(conversation_id.to_owned()))
+    }
+
+    fn kill(&self, conversation_id: &str, _reason: Option<AgentKillReason>) -> Result<(), AgentError> {
+        self.agents.lock().unwrap().remove(conversation_id);
+        Ok(())
+    }
+
+    fn kill_and_wait(
+        &self,
+        conversation_id: &str,
+        reason: Option<AgentKillReason>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        let _ = self.kill(conversation_id, reason);
+        Box::pin(std::future::ready(()))
+    }
+
+    async fn clear(&self) {
+        self.agents.lock().unwrap().clear();
+    }
+
+    fn active_count(&self) -> usize {
+        self.agents.lock().unwrap().len()
+    }
+
+    fn collect_idle(&self, _idle_threshold_ms: TimestampMs) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn send_to_agent_answers_pending_single_question_ask_on_lark() {
+    let db = init_database_memory().await.unwrap();
+    let pool = db.pool().clone();
+
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let task_manager = Arc::new(AskPendingTaskManager {
+        agents: Mutex::new(std::collections::HashMap::new()),
+    });
+    let task_manager_trait: Arc<dyn IWorkerTaskManager> = task_manager.clone();
+
+    let conversation_svc = Arc::new(ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(TestBroadcaster::new()),
+        Arc::new(NoopSkillResolver),
+        Arc::clone(&task_manager_trait),
+        Arc::new(SqliteConversationRepository::new(pool.clone())),
+        Arc::new(SqliteAgentMetadataRepository::new(pool.clone())),
+        Arc::new(SqliteAcpSessionRepository::new(pool.clone())),
+    ));
+    let settings = Arc::new(ChannelSettingsService::new(Arc::new(
+        SqliteClientPreferenceRepository::new(pool),
+    )));
+    let message_svc =
+        ChannelMessageService::new(Arc::clone(&conversation_svc), Arc::clone(&task_manager_trait), settings);
+
+    let conv = conversation_svc
+        .create(
+            TEST_OWNER_USER_ID,
+            aionui_api_types::CreateConversationRequest {
+                r#type: Some(AgentType::Aionrs),
+                name: Some("lark-ask".into()),
+                model: None,
+                assistant: None,
+                source: Some(aionui_common::ConversationSource::Lark),
+                channel_chat_id: Some("oc_lark_1".into()),
+                extra: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    task_manager.agents.lock().unwrap().insert(
+        conv.id.clone(),
+        AgentInstance::Mock(Arc::new(AskPendingAgent::new(
+            &conv.id,
+            serde_json::json!([{"question": "Which format?", "options": [{"label": "Markdown"}]}]),
+            Arc::clone(&answered),
+        ))),
+    );
+
+    let session = AssistantSessionRow {
+        id: "session-lark-ask".to_owned(),
+        user_id: "channel-user-lark".to_owned(),
+        agent_type: "acp".to_owned(),
+        conversation_id: Some(conv.id.clone()),
+        workspace: None,
+        chat_id: Some("oc_lark_1".to_owned()),
+        created_at: 1,
+        last_activity: 1,
+    };
+
+    let result = message_svc
+        .send_to_agent(TEST_OWNER_USER_ID, &session, "Markdown", vec![], PluginType::Lark)
+        .await
+        .unwrap();
+
+    assert_eq!(result.conversation_id, conv.id);
+    assert!(
+        result.stream_rx.is_none(),
+        "answering a pending ask must reuse the original turn's stream relay"
+    );
+    let recorded = answered.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, "call-ask-1");
+    let answers = recorded[0].1.as_ref().expect("answers should be Some");
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].question, "Which format?");
+    assert_eq!(answers[0].labels, vec!["Markdown"]);
+}
+
+#[tokio::test]
+async fn send_to_agent_rejects_text_reply_for_multi_question_ask_on_lark() {
+    let db = init_database_memory().await.unwrap();
+    let pool = db.pool().clone();
+
+    let answered = Arc::new(Mutex::new(Vec::new()));
+    let task_manager = Arc::new(AskPendingTaskManager {
+        agents: Mutex::new(std::collections::HashMap::new()),
+    });
+    let task_manager_trait: Arc<dyn IWorkerTaskManager> = task_manager.clone();
+
+    let conversation_svc = Arc::new(ConversationService::new(
+        std::env::temp_dir(),
+        Arc::new(TestBroadcaster::new()),
+        Arc::new(NoopSkillResolver),
+        Arc::clone(&task_manager_trait),
+        Arc::new(SqliteConversationRepository::new(pool.clone())),
+        Arc::new(SqliteAgentMetadataRepository::new(pool.clone())),
+        Arc::new(SqliteAcpSessionRepository::new(pool.clone())),
+    ));
+    let settings = Arc::new(ChannelSettingsService::new(Arc::new(
+        SqliteClientPreferenceRepository::new(pool),
+    )));
+    let message_svc =
+        ChannelMessageService::new(Arc::clone(&conversation_svc), Arc::clone(&task_manager_trait), settings);
+
+    let conv = conversation_svc
+        .create(
+            TEST_OWNER_USER_ID,
+            aionui_api_types::CreateConversationRequest {
+                r#type: Some(AgentType::Aionrs),
+                name: Some("lark-multi-ask".into()),
+                model: None,
+                assistant: None,
+                source: Some(aionui_common::ConversationSource::Lark),
+                channel_chat_id: Some("oc_lark_2".into()),
+                extra: serde_json::json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    task_manager.agents.lock().unwrap().insert(
+        conv.id.clone(),
+        AgentInstance::Mock(Arc::new(AskPendingAgent::new(
+            &conv.id,
+            serde_json::json!([
+                {"question": "Q1", "options": [{"label": "A"}]},
+                {"question": "Q2", "options": [{"label": "B"}]}
+            ]),
+            Arc::clone(&answered),
+        ))),
+    );
+
+    let session = AssistantSessionRow {
+        id: "session-lark-multi-ask".to_owned(),
+        user_id: "channel-user-lark".to_owned(),
+        agent_type: "acp".to_owned(),
+        conversation_id: Some(conv.id.clone()),
+        workspace: None,
+        chat_id: Some("oc_lark_2".to_owned()),
+        created_at: 1,
+        last_activity: 1,
+    };
+
+    let err = message_svc
+        .send_to_agent(TEST_OWNER_USER_ID, &session, "A", vec![], PluginType::Lark)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ChannelError::MessageSendFailed(_)));
+    assert!(
+        err.to_string().contains("请在 Studio 中提交这一组问题，再继续对话。"),
+        "multi-question reply on Lark should surface the same Studio guidance as WeChat, got: {err}"
+    );
+    assert!(answered.lock().unwrap().is_empty());
+}
