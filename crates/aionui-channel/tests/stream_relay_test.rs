@@ -1093,3 +1093,147 @@ async fn weixin_flushes_buffered_text_on_midturn_boundary() {
     let texts: Vec<_> = recorder.take_sends().into_iter().filter_map(|m| m.text).collect();
     assert_eq!(texts, vec!["First reply", "Second reply"]);
 }
+
+#[tokio::test]
+async fn lark_reuses_thinking_placeholder_after_initial_message_lifecycle_started() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    );
+
+    // Claude CLI emits MessageLifecycle::Started for the user's initial prompt
+    // before any assistant text arrives. The relay must keep editing the
+    // initial "⏳ Thinking..." card rather than abandoning it.
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "user-msg-1".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Hello from Lark!".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    assert_eq!(
+        sends.len(),
+        1,
+        "only the initial Thinking placeholder should be sent, got sends={sends:?}"
+    );
+    assert!(
+        sends[0].text.as_deref().is_some_and(|t| t.contains("Thinking")),
+        "first send should be the Thinking placeholder, got sends={sends:?}"
+    );
+
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("Hello from Lark!")),
+        "Thinking placeholder should be edited in place with the reply, got edits={edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_reuses_thinking_placeholder_after_leading_segment_break() {
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    );
+
+    tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Done!".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let sends = recorder.take_sends();
+    assert_eq!(
+        sends.len(),
+        1,
+        "leading SegmentBreak must not orphan the Thinking placeholder, got sends={sends:?}"
+    );
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("Done!")),
+        "Thinking placeholder should be edited in place with the reply, got edits={edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_reuses_thinking_placeholder_when_midturn_boundary_fires_before_text() {
+    use tokio::sync::Notify;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+    let boundary = Arc::new(Notify::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_turn_boundary(Arc::clone(&boundary));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Mid-turn boundary fires before any assistant text has been produced.
+    boundary.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Combined reply".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    handle.await.unwrap();
+
+    let sends = recorder.take_sends();
+    assert_eq!(
+        sends.len(),
+        1,
+        "mid-turn boundary before text must not orphan the Thinking placeholder, got sends={sends:?}"
+    );
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("Combined reply")),
+        "Thinking placeholder should be edited in place with the reply, got edits={edits:?}"
+    );
+}
