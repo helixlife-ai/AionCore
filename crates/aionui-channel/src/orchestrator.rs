@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use tokio::sync::mpsc;
+use dashmap::DashMap;
+use tokio::sync::{Notify, mpsc};
 use tracing::{debug, error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
@@ -22,6 +23,11 @@ pub struct ChannelOrchestrator {
     message_service: Arc<ChannelMessageService>,
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
+    /// Per-conversation boundary notifier for currently running stream relays.
+    /// Signaled when a mid-turn follow-up message reuses an active relay so
+    /// editable platforms (e.g. Lark) seal the card above the user's message
+    /// and open a fresh card below it.
+    active_relays: Arc<DashMap<String, Arc<Notify>>>,
 }
 
 impl ChannelOrchestrator {
@@ -36,6 +42,7 @@ impl ChannelOrchestrator {
             message_service,
             session_manager,
             sender,
+            active_relays: Arc::new(DashMap::new()),
         }
     }
 
@@ -76,6 +83,7 @@ impl ChannelOrchestrator {
         let msg_svc = Arc::clone(&self.message_service);
         let session_mgr = Arc::clone(&self.session_manager);
         let sender = Arc::clone(&self.sender);
+        let active_relays = Arc::clone(&self.active_relays);
 
         tokio::spawn(async move {
             match executor.handle_incoming_message(&msg).await {
@@ -108,6 +116,7 @@ impl ChannelOrchestrator {
                         &msg_svc,
                         &session_mgr,
                         &sender,
+                        &active_relays,
                         &owner_user_id,
                         &session_id,
                         conversation_id.as_deref(),
@@ -176,6 +185,7 @@ async fn handle_dispatched(
     msg_svc: &Arc<ChannelMessageService>,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
+    active_relays: &Arc<DashMap<String, Arc<Notify>>>,
     owner_user_id: &str,
     session_id: &str,
     conversation_id: Option<&str>,
@@ -243,11 +253,25 @@ async fn handle_dispatched(
             throttle_ms: throttle_ms_for_platform(platform),
             workspace: send_result.workspace.clone(),
         };
-        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender));
-        tokio::spawn(relay.run(rx));
+        let boundary = Arc::new(Notify::new());
+        let conv_id = send_result.conversation_id.clone();
+        active_relays.insert(conv_id.clone(), Arc::clone(&boundary));
+        let relays = Arc::clone(active_relays);
+        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender)).with_turn_boundary(Arc::clone(&boundary));
+        tokio::spawn(async move {
+            relay.run(rx).await;
+            relays.remove_if(&conv_id, |_, current| Arc::ptr_eq(current, &boundary));
+        });
     } else {
+        let notified = if let Some(boundary) = active_relays.get(&send_result.conversation_id) {
+            boundary.notify_one();
+            true
+        } else {
+            false
+        };
         debug!(
             conversation_id = %send_result.conversation_id,
+            notified,
             "reusing existing stream relay for active turn"
         );
     }
