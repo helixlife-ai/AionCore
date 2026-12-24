@@ -443,4 +443,97 @@ mod tests {
         let sends = harness.sends(1).await;
         assert_eq!((&*sends[0].1, &*sends[0].2), ("slack", "C-room"));
     }
+
+    #[tokio::test]
+    async fn finished_run_pushes_text_and_file_to_lark_after_sessions_cleared() {
+        let harness = Harness::new(Reply::Texts(vec![
+            "飞书定时结果已保存".into(),
+            "任务已完成！\n\n[AIONUI_CHANNEL_SEND]\n{\"type\":\"file\",\"path\":\"./lark-result.md\"}\n[/AIONUI_CHANNEL_SEND]".into(),
+        ]))
+        .await;
+        std::fs::write(harness.tmp.path().join("workspace/lark-result.md"), "# lark result").unwrap();
+        // Lark `platform_user_id` (`ou_...`) differs from `chat_id` (`oc_...`).
+        harness.authorize("lark", "ou_lark_user_1").await;
+
+        let request: CreateConversationRequest = serde_json::from_value(serde_json::json!({
+            "type": "acp",
+            "source": "lark",
+            "channel_chat_id": "oc_lark_chat_1",
+            "extra": {
+                "workspace": harness.tmp.path().join("workspace"),
+                "custom_workspace": true,
+                "channel_user_id": "channel-user"
+            }
+        }))
+        .unwrap();
+        let conversation_id = harness
+            .services
+            .conversation_service
+            .create(OWNER, request)
+            .await
+            .unwrap()
+            .id;
+
+        // No row in `assistant_sessions` (simulating `clear_all_sessions` after
+        // settings sync or `/new`). Delivery must still reach Lark.
+        let result = harness.executor.execute(&job(&conversation_id)).await;
+        assert!(matches!(result, ExecutionResult::Success { .. }), "{result:?}");
+
+        let sends = harness.sends(2).await;
+        assert_eq!(
+            (&*sends[0].0, &*sends[0].1, &*sends[0].2),
+            (OWNER, "lark", "oc_lark_chat_1")
+        );
+        assert!(text(&sends[0].3).contains("飞书定时结果已保存"));
+        assert!(text(&sends[0].3).contains("任务已完成"));
+        assert_eq!(sends[1].3.message_type, OutgoingMessageType::File);
+        assert_eq!(sends[1].3.file_name.as_deref(), Some("lark-result.md"));
+    }
+
+    #[tokio::test]
+    async fn revoked_lark_user_with_channel_user_id_receives_nothing() {
+        let harness = Harness::new(Reply::Texts(vec!["done".into()])).await;
+        // Another Lark user is still authorized, while the conversation's owner
+        // (`revoked-lark-user`) was revoked.
+        harness.authorize("lark", "ou_other_user").await;
+
+        let request: CreateConversationRequest = serde_json::from_value(serde_json::json!({
+            "type": "acp",
+            "source": "lark",
+            "channel_chat_id": "oc_lark_chat_revoked",
+            "extra": {
+                "workspace": harness.tmp.path().join("workspace"),
+                "custom_workspace": true,
+                "channel_user_id": "revoked-lark-user"
+            }
+        }))
+        .unwrap();
+        let conversation_id = harness
+            .services
+            .conversation_service
+            .create(OWNER, request)
+            .await
+            .unwrap()
+            .id;
+
+        harness.executor.execute(&job(&conversation_id)).await;
+        harness.sends(0).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_lark_conversation_without_session_pushes_until_all_lark_users_revoked() {
+        let harness = Harness::new(Reply::Texts(vec!["legacy lark ping".into()])).await;
+        harness.authorize("lark", "ou_legacy_user").await;
+        let conversation_id = harness.conversation(Some("lark"), Some("oc_legacy_chat")).await;
+
+        harness.executor.execute(&job(&conversation_id)).await;
+        let sends = harness.sends(1).await;
+        assert_eq!((&*sends[0].1, &*sends[0].2), ("lark", "oc_legacy_chat"));
+        assert_eq!(text(&sends[0].3), "legacy lark ping");
+
+        // Once the authorized Lark user is revoked, legacy fallback stops pushing.
+        harness.channel_repo.delete_user(OWNER, "channel-user").await.unwrap();
+        harness.executor.execute(&job(&conversation_id)).await;
+        harness.sends(0).await;
+    }
 }

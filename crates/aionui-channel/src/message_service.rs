@@ -226,6 +226,9 @@ impl ChannelMessageService {
         } else {
             agent_config.backend.as_deref()
         });
+        if !session.user_id.trim().is_empty() {
+            extra["channel_user_id"] = serde_json::Value::String(session.user_id.clone());
+        }
         let name = assistant_name.unwrap_or_else(|| {
             channel_conversation_name(
                 platform,
