@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use dashmap::DashMap;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use crate::action::{ActionExecutor, MessageResult};
@@ -23,11 +23,12 @@ pub struct ChannelOrchestrator {
     message_service: Arc<ChannelMessageService>,
     session_manager: Arc<SessionManager>,
     sender: Arc<dyn ChannelSender>,
-    /// Per-conversation boundary notifier for currently running stream relays.
-    /// Signaled when a mid-turn follow-up message reuses an active relay so
-    /// editable platforms (e.g. Lark) seal the card above the user's message
-    /// and open a fresh card below it.
-    active_relays: Arc<DashMap<String, Arc<Notify>>>,
+    /// Per-conversation mid-turn control channel for currently running stream
+    /// relays. Receives `Some(msg_id)` when a mid-turn follow-up message reuses
+    /// an active relay (so the relay seals the current card and stays alive
+    /// across `Finish` if the backend queues a follow-up turn) or `None` for a
+    /// plain boundary (e.g. an Ask reply).
+    active_relays: Arc<DashMap<String, mpsc::UnboundedSender<Option<String>>>>,
 }
 
 impl ChannelOrchestrator {
@@ -185,7 +186,7 @@ async fn handle_dispatched(
     msg_svc: &Arc<ChannelMessageService>,
     session_mgr: &Arc<SessionManager>,
     sender: &Arc<dyn ChannelSender>,
-    active_relays: &Arc<DashMap<String, Arc<Notify>>>,
+    active_relays: &Arc<DashMap<String, mpsc::UnboundedSender<Option<String>>>>,
     owner_user_id: &str,
     session_id: &str,
     conversation_id: Option<&str>,
@@ -253,25 +254,25 @@ async fn handle_dispatched(
             throttle_ms: throttle_ms_for_platform(platform),
             workspace: send_result.workspace.clone(),
         };
-        let boundary = Arc::new(Notify::new());
+        let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
         let conv_id = send_result.conversation_id.clone();
-        active_relays.insert(conv_id.clone(), Arc::clone(&boundary));
+        active_relays.insert(conv_id.clone(), midturn_tx.clone());
         let relays = Arc::clone(active_relays);
-        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender)).with_turn_boundary(Arc::clone(&boundary));
+        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender)).with_midturn_receiver(midturn_rx);
         tokio::spawn(async move {
             relay.run(rx).await;
-            relays.remove_if(&conv_id, |_, current| Arc::ptr_eq(current, &boundary));
+            relays.remove_if(&conv_id, |_, current| current.same_channel(&midturn_tx));
         });
     } else {
-        let notified = if let Some(boundary) = active_relays.get(&send_result.conversation_id) {
-            boundary.notify_one();
-            true
+        let notified = if let Some(midturn_tx) = active_relays.get(&send_result.conversation_id) {
+            midturn_tx.send(send_result.midturn_msg_id.clone()).is_ok()
         } else {
             false
         };
         debug!(
             conversation_id = %send_result.conversation_id,
             notified,
+            has_midturn_msg_id = send_result.midturn_msg_id.is_some(),
             "reusing existing stream relay for active turn"
         );
     }

@@ -794,6 +794,10 @@ async fn send_to_agent_omits_stream_rx_on_midturn_delivery_preventing_duplicate_
         second.stream_rx.is_none(),
         "mid-turn delivery must reuse the existing turn's stream relay instead of returning a second receiver"
     );
+    assert!(
+        second.midturn_msg_id.is_some(),
+        "mid-turn delivery must return the minted msg_id so the active relay can track follow-up turns"
+    );
     assert_eq!(midturn_messages.lock().unwrap().as_slice(), &["second message"]);
 
     // 3. Finish the turn and confirm only a single reply was delivered.

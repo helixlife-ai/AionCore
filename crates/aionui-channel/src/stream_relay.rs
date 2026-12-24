@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aionui_ai_agent::AgentStreamEvent;
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
 use async_trait::async_trait;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tracing::{debug, error, info, warn};
 
 use crate::error::ChannelError;
@@ -61,6 +62,83 @@ pub trait ChannelSender: Send + Sync {
     ) -> Result<(), ChannelError>;
 }
 
+/// Default maximum time to wait between an earlier turn's `Finish` and the
+/// start of a queued mid-turn follow-up turn before exiting the relay.
+///
+/// Matches `PENDING_STARTED_TTL` in `aionui-conversation`: real Claude CLI
+/// follow-up turns open immediately after the current turn's `result`, so 30s
+/// gives ample headroom while preventing a leaked relay if a terminal echo is
+/// lost or a backend never opens a second turn.
+const DEFAULT_MIDTURN_FOLLOWUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tracks mid-turn user messages delivered into an active relay so that when
+/// the current turn emits `Finish` while queued follow-up messages are still
+/// waiting for their own turn (e.g. Claude CLI's queued follow-up turn after
+/// `result`), the relay seals the finished turn's output and stays alive to
+/// deliver the follow-up turn's reply instead of exiting early and dropping it.
+#[derive(Default)]
+struct MidturnTracker {
+    /// Messages delivered mid-turn or announced as `Queued`, not yet started
+    /// in a turn. While non-empty, `Finish` ends an earlier turn and the relay
+    /// must stay alive for the follow-up turn.
+    queued: HashSet<String>,
+    /// Messages whose `Started` lifecycle echo arrived. The currently running
+    /// turn is serving them, so the next `Finish` completes them.
+    started: HashSet<String>,
+    /// Messages that already reached a terminal lifecycle phase (`Completed`
+    /// or `Cancelled`) or were completed by a `Finish` after `Started`, so a
+    /// late mid-turn delivery notification from the orchestrator cannot re-arm
+    /// them as `Queued`.
+    finished: HashSet<String>,
+}
+
+impl MidturnTracker {
+    fn on_midturn_delivered(&mut self, msg_id: String) {
+        if !self.started.contains(&msg_id) && !self.finished.contains(&msg_id) {
+            self.queued.insert(msg_id);
+        }
+    }
+
+    fn on_lifecycle(&mut self, client_msg_id: &str, phase: MessageLifecyclePhase) {
+        match phase {
+            MessageLifecyclePhase::Queued => {
+                if !self.started.contains(client_msg_id) && !self.finished.contains(client_msg_id) {
+                    self.queued.insert(client_msg_id.to_owned());
+                }
+            }
+            MessageLifecyclePhase::Started => {
+                self.queued.remove(client_msg_id);
+                if !self.finished.contains(client_msg_id) {
+                    self.started.insert(client_msg_id.to_owned());
+                }
+            }
+            MessageLifecyclePhase::Completed | MessageLifecyclePhase::Cancelled => {
+                self.queued.remove(client_msg_id);
+                self.started.remove(client_msg_id);
+                self.finished.insert(client_msg_id.to_owned());
+            }
+        }
+    }
+
+    /// Called when a turn emits `Finish`. Any messages that had `Started` were
+    /// served by the turn that just ended; returns `true` if queued follow-up
+    /// messages remain and the relay must stay alive for the next turn.
+    fn on_turn_finished(&mut self) -> bool {
+        for id in self.started.drain() {
+            self.finished.insert(id);
+        }
+        !self.queued.is_empty()
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.queued.is_empty() || !self.started.is_empty()
+    }
+
+    fn queued_len(&self) -> usize {
+        self.queued.len()
+    }
+}
+
 /// Relays agent stream events to an IM platform.
 ///
 /// Responsibilities:
@@ -75,6 +153,13 @@ pub struct ChannelStreamRelay {
     /// into the same active turn so editable platforms seal the card above the
     /// user's message and start a new card below it.
     turn_boundary: Option<Arc<Notify>>,
+    /// Optional channel delivering mid-turn notifications from the
+    /// orchestrator. `Some(msg_id)` tracks a mid-turn user message across turn
+    /// boundaries; `None` signals a plain segment boundary (e.g. an Ask reply).
+    midturn_rx: Option<mpsc::UnboundedReceiver<Option<String>>>,
+    /// Safety timeout when waiting between a finished turn and a queued
+    /// mid-turn follow-up turn.
+    followup_timeout: Duration,
 }
 
 impl ChannelStreamRelay {
@@ -83,6 +168,8 @@ impl ChannelStreamRelay {
             config,
             sender,
             turn_boundary: None,
+            midturn_rx: None,
+            followup_timeout: DEFAULT_MIDTURN_FOLLOWUP_TIMEOUT,
         }
     }
 
@@ -90,6 +177,21 @@ impl ChannelStreamRelay {
     /// message is injected into this relay's active turn.
     pub fn with_turn_boundary(mut self, notify: Arc<Notify>) -> Self {
         self.turn_boundary = Some(notify);
+        self
+    }
+
+    /// Attach a channel receiving mid-turn delivery notifications (`Some(msg_id)`
+    /// for a queued/steered user message, `None` for a plain boundary such as
+    /// answering an `Ask` prompt).
+    pub fn with_midturn_receiver(mut self, rx: mpsc::UnboundedReceiver<Option<String>>) -> Self {
+        self.midturn_rx = Some(rx);
+        self
+    }
+
+    /// Override the safety timeout for awaiting a queued mid-turn follow-up
+    /// turn after an earlier turn's `Finish` (primarily for tests).
+    pub fn with_followup_timeout(mut self, timeout: Duration) -> Self {
+        self.followup_timeout = timeout;
         self
     }
 
@@ -256,13 +358,40 @@ impl ChannelStreamRelay {
     }
 
     /// WeChat-specific relay: no edit support, accumulate text then send once.
-    async fn run_weixin(self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
+    async fn run_weixin(mut self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
         let mut text_buffer = String::new();
         let mut has_content = false;
+        let mut tracker = MidturnTracker::default();
+        let mut awaiting_followup = false;
+        let mut followup_deadline: Option<tokio::time::Instant> = None;
+        let mut midturn_rx = self.midturn_rx.take();
 
         loop {
             let next_event = tokio::select! {
                 biased;
+                msg = async {
+                    match midturn_rx.as_mut() {
+                        Some(ch) => ch.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match msg {
+                        Some(midturn_msg_id) => {
+                            if let Some(id) = midturn_msg_id {
+                                tracker.on_midturn_delivered(id);
+                            }
+                            if has_content && !text_buffer.trim().is_empty() {
+                                self.deliver_final(&text_buffer, None).await;
+                                text_buffer.clear();
+                                has_content = false;
+                            }
+                        }
+                        None => {
+                            midturn_rx = None;
+                        }
+                    }
+                    continue;
+                }
                 _ = async {
                     match self.turn_boundary.as_ref() {
                         Some(notify) => notify.notified().await,
@@ -276,6 +405,20 @@ impl ChannelStreamRelay {
                     }
                     continue;
                 }
+                _ = async {
+                    match followup_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    warn!(
+                        plugin_id = %self.config.plugin_id,
+                        chat_id = %self.config.chat_id,
+                        queued_midturn = tracker.queued_len(),
+                        "timed out waiting for queued mid-turn follow-up turn (weixin); exiting relay"
+                    );
+                    break;
+                }
                 ev = rx.recv() => ev,
             };
 
@@ -287,16 +430,34 @@ impl ChannelStreamRelay {
                         has_content = false;
                     }
                 }
-                Ok(AgentStreamEvent::MessageLifecycle(data))
-                    if matches!(data.phase, MessageLifecyclePhase::Started) =>
-                {
-                    if has_content && !text_buffer.trim().is_empty() {
-                        self.deliver_final(&text_buffer, None).await;
-                        text_buffer.clear();
-                        has_content = false;
+                Ok(AgentStreamEvent::MessageLifecycle(data)) => {
+                    tracker.on_lifecycle(&data.client_msg_id, data.phase);
+                    match data.phase {
+                        MessageLifecyclePhase::Started => {
+                            awaiting_followup = false;
+                            followup_deadline = None;
+                            if has_content && !text_buffer.trim().is_empty() {
+                                self.deliver_final(&text_buffer, None).await;
+                                text_buffer.clear();
+                                has_content = false;
+                            }
+                        }
+                        MessageLifecyclePhase::Completed | MessageLifecyclePhase::Cancelled => {
+                            if awaiting_followup && !tracker.has_pending() {
+                                info!(
+                                    plugin_id = %self.config.plugin_id,
+                                    chat_id = %self.config.chat_id,
+                                    "queued mid-turn messages resolved while awaiting follow-up (weixin); exiting relay"
+                                );
+                                break;
+                            }
+                        }
+                        MessageLifecyclePhase::Queued => {}
                     }
                 }
                 Ok(AgentStreamEvent::Ask(payload)) => {
+                    awaiting_followup = false;
+                    followup_deadline = None;
                     if let Some(prompt) = format_ask_prompt(&payload)
                         && let Err(e) = self
                             .sender
@@ -313,11 +474,18 @@ impl ChannelStreamRelay {
                 }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
                     Some(StreamAction::AppendText(chunk)) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
                         text_buffer.push_str(&chunk);
                         has_content = true;
                     }
-                    Some(StreamAction::Thinking(_)) => {}
+                    Some(StreamAction::Thinking(_)) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
+                    }
                     Some(StreamAction::ToolCall { .. }) if has_content && !text_buffer.trim().is_empty() => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
                         if text_buffer.contains(crate::channel_send_protocol::CHANNEL_SEND_START)
                             && text_buffer.contains(crate::channel_send_protocol::CHANNEL_SEND_END)
                         {
@@ -341,18 +509,38 @@ impl ChannelStreamRelay {
                         text_buffer.clear();
                         has_content = false;
                     }
-                    Some(StreamAction::ToolCall { .. }) => {}
+                    Some(StreamAction::ToolCall { .. }) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
+                    }
                     Some(StreamAction::Finish) => {
                         // WeChat has no edit: deliver the final reply (and any
                         // protocol media) as new sends.
-                        self.deliver_final(&text_buffer, None).await;
-                        info!(
-                            plugin_id = %self.config.plugin_id,
-                            chat_id = %self.config.chat_id,
-                            text_len = text_buffer.len(),
-                            "channel stream relay finished (weixin)"
-                        );
-                        break;
+                        let delivered_len = text_buffer.len();
+                        if has_content {
+                            self.deliver_final(&text_buffer, None).await;
+                            text_buffer.clear();
+                            has_content = false;
+                        }
+                        if tracker.on_turn_finished() {
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = delivered_len,
+                                queued_midturn = tracker.queued_len(),
+                                "channel stream relay finished turn (weixin); staying alive for queued mid-turn follow-up"
+                            );
+                            awaiting_followup = true;
+                            followup_deadline = Some(tokio::time::Instant::now() + self.followup_timeout);
+                        } else {
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = delivered_len,
+                                "channel stream relay finished (weixin)"
+                            );
+                            break;
+                        }
                     }
                     Some(StreamAction::Error(msg)) => {
                         let error_msg = UnifiedOutgoingMessage {
@@ -404,7 +592,7 @@ impl ChannelStreamRelay {
     }
 
     /// Standard relay for platforms that support edit (Telegram, Lark, DingTalk).
-    async fn run_editable(self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
+    async fn run_editable(mut self, mut rx: broadcast::Receiver<AgentStreamEvent>) {
         let throttle = Duration::from_millis(self.config.throttle_ms);
 
         let thinking_msg = ChannelMessageService::build_thinking_message();
@@ -429,10 +617,40 @@ impl ChannelStreamRelay {
         let mut text_buffer = String::new();
         let mut last_edit = Instant::now() - throttle;
         let mut has_content = false;
+        let mut tracker = MidturnTracker::default();
+        let mut awaiting_followup = false;
+        let mut followup_deadline: Option<tokio::time::Instant> = None;
+        let mut midturn_rx = self.midturn_rx.take();
 
         loop {
             let next_event = tokio::select! {
                 biased;
+                msg = async {
+                    match midturn_rx.as_mut() {
+                        Some(ch) => ch.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match msg {
+                        Some(midturn_msg_id) => {
+                            if let Some(id) = midturn_msg_id {
+                                tracker.on_midturn_delivered(id);
+                            }
+                            self.seal_editable_segment(
+                                &mut text_buffer,
+                                &mut has_content,
+                                &mut active_msg_id,
+                                &mut last_edit,
+                                throttle,
+                            )
+                            .await;
+                        }
+                        None => {
+                            midturn_rx = None;
+                        }
+                    }
+                    continue;
+                }
                 _ = async {
                     match self.turn_boundary.as_ref() {
                         Some(notify) => notify.notified().await,
@@ -449,6 +667,20 @@ impl ChannelStreamRelay {
                     .await;
                     continue;
                 }
+                _ = async {
+                    match followup_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    warn!(
+                        plugin_id = %self.config.plugin_id,
+                        chat_id = %self.config.chat_id,
+                        queued_midturn = tracker.queued_len(),
+                        "timed out waiting for queued mid-turn follow-up turn; exiting relay"
+                    );
+                    break;
+                }
                 ev = rx.recv() => ev,
             };
 
@@ -463,19 +695,37 @@ impl ChannelStreamRelay {
                     )
                     .await;
                 }
-                Ok(AgentStreamEvent::MessageLifecycle(data))
-                    if matches!(data.phase, MessageLifecyclePhase::Started) =>
-                {
-                    self.seal_editable_segment(
-                        &mut text_buffer,
-                        &mut has_content,
-                        &mut active_msg_id,
-                        &mut last_edit,
-                        throttle,
-                    )
-                    .await;
+                Ok(AgentStreamEvent::MessageLifecycle(data)) => {
+                    tracker.on_lifecycle(&data.client_msg_id, data.phase);
+                    match data.phase {
+                        MessageLifecyclePhase::Started => {
+                            awaiting_followup = false;
+                            followup_deadline = None;
+                            self.seal_editable_segment(
+                                &mut text_buffer,
+                                &mut has_content,
+                                &mut active_msg_id,
+                                &mut last_edit,
+                                throttle,
+                            )
+                            .await;
+                        }
+                        MessageLifecyclePhase::Completed | MessageLifecyclePhase::Cancelled => {
+                            if awaiting_followup && !tracker.has_pending() {
+                                info!(
+                                    plugin_id = %self.config.plugin_id,
+                                    chat_id = %self.config.chat_id,
+                                    "queued mid-turn messages resolved while awaiting follow-up; exiting relay"
+                                );
+                                break;
+                            }
+                        }
+                        MessageLifecyclePhase::Queued => {}
+                    }
                 }
                 Ok(AgentStreamEvent::Ask(payload)) => {
+                    awaiting_followup = false;
+                    followup_deadline = None;
                     if let Some(prompt) = format_ask_prompt(&payload) {
                         let prompt_msg = ChannelMessageService::build_streaming_message(&prompt);
                         if has_content && !text_buffer.trim().is_empty() {
@@ -572,6 +822,8 @@ impl ChannelStreamRelay {
                 }
                 Ok(event) => match ChannelMessageService::process_stream_event(&event) {
                     Some(StreamAction::AppendText(chunk)) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
                         text_buffer.push_str(&chunk);
                         has_content = true;
                         if last_edit.elapsed() >= throttle {
@@ -608,8 +860,13 @@ impl ChannelStreamRelay {
                             last_edit = Instant::now();
                         }
                     }
-                    Some(StreamAction::Thinking(_)) => {}
+                    Some(StreamAction::Thinking(_)) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
+                    }
                     Some(StreamAction::ToolCall { name, .. }) => {
+                        awaiting_followup = false;
+                        followup_deadline = None;
                         let msg = ChannelMessageService::build_streaming_message(&format!("\u{23f3} {name}..."));
                         match active_msg_id.as_deref() {
                             Some(msg_id) => {
@@ -641,15 +898,34 @@ impl ChannelStreamRelay {
                         }
                     }
                     Some(StreamAction::Finish) => {
-                        self.send_final_edit(&text_buffer, has_content, active_msg_id.as_deref())
-                            .await;
-                        info!(
-                            plugin_id = %self.config.plugin_id,
-                            chat_id = %self.config.chat_id,
-                            text_len = text_buffer.len(),
-                            "channel stream relay finished"
-                        );
-                        break;
+                        let delivered_len = text_buffer.len();
+                        self.seal_editable_segment(
+                            &mut text_buffer,
+                            &mut has_content,
+                            &mut active_msg_id,
+                            &mut last_edit,
+                            throttle,
+                        )
+                        .await;
+                        if tracker.on_turn_finished() {
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = delivered_len,
+                                queued_midturn = tracker.queued_len(),
+                                "channel stream relay finished turn; staying alive for queued mid-turn follow-up"
+                            );
+                            awaiting_followup = true;
+                            followup_deadline = Some(tokio::time::Instant::now() + self.followup_timeout);
+                        } else {
+                            info!(
+                                plugin_id = %self.config.plugin_id,
+                                chat_id = %self.config.chat_id,
+                                text_len = delivered_len,
+                                "channel stream relay finished"
+                            );
+                            break;
+                        }
                     }
                     Some(StreamAction::Error(msg)) => {
                         let error_msg = UnifiedOutgoingMessage {

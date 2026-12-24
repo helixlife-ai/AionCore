@@ -100,6 +100,7 @@ impl ChannelMessageService {
                 conversation_id,
                 workspace: None,
                 stream_rx: None,
+                midturn_msg_id: None,
             });
         }
 
@@ -157,6 +158,7 @@ impl ChannelMessageService {
                 conversation_id,
                 workspace: None,
                 stream_rx: None,
+                midturn_msg_id: Some(response.msg_id),
             });
         }
 
@@ -188,6 +190,7 @@ impl ChannelMessageService {
             conversation_id,
             workspace,
             stream_rx: Some(stream_rx),
+            midturn_msg_id: None,
         })
     }
 
@@ -434,6 +437,11 @@ pub struct SendResult {
     /// (e.g. mid-turn delivery or answering a pending ask) whose original
     /// turn already owns the stream relay.
     pub stream_rx: Option<broadcast::Receiver<AgentStreamEvent>>,
+    /// Correlation message ID when the message was delivered mid-turn into an
+    /// active turn (`delivered_midturn == true`). Forwarded to the active
+    /// `ChannelStreamRelay` so it stays alive across the current turn's
+    /// `Finish` if the backend queues the message for a follow-up turn.
+    pub midturn_msg_id: Option<String>,
 }
 
 /// Actions derived from agent stream events.
