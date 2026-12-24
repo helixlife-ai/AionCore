@@ -166,6 +166,176 @@ async fn weixin_forwards_a_pending_question_before_turn_completion() {
 }
 
 #[tokio::test]
+async fn lark_forwards_single_question_ask_matching_weixin_and_continues_in_new_message() {
+    let ask_payload = serde_json::json!({
+        "questions": [{
+            "question": "Which format?",
+            "options": [{"label": "Markdown"}, {"label": "Word"}]
+        }]
+    });
+
+    // Capture the exact WeChat prompt for parity comparison.
+    let wx_recorder = Arc::new(MessageRecorder::new());
+    let wx_relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        wx_recorder.clone(),
+    );
+    let (wx_tx, wx_rx) = broadcast::channel(8);
+    wx_tx.send(AgentStreamEvent::Ask(ask_payload.clone())).unwrap();
+    drop(wx_tx);
+    wx_relay.run(wx_rx).await;
+    let wx_prompt = wx_recorder
+        .take_sends()
+        .into_iter()
+        .find_map(|m| m.text)
+        .expect("weixin should send ask prompt");
+
+    // Verify Lark emits the exact same prompt text, and posts subsequent
+    // text/finish in a fresh message rather than overwriting the ask card.
+    let lark_recorder = Arc::new(MessageRecorder::new());
+    let lark_relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        lark_recorder.clone(),
+    );
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Ask(ask_payload)).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Task created.".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    lark_relay.run(rx).await;
+
+    let edits = lark_recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some(wx_prompt.as_str())),
+        "Lark should render the exact same ask prompt as WeChat ({wx_prompt:?}), got edits={edits:?}"
+    );
+    let sends = lark_recorder.take_sends();
+    assert!(
+        sends.iter().any(|m| m.text.as_deref() == Some("Task created.")),
+        "post-ask continuation should be sent as a new message below the ask prompt, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_forwards_multi_question_ask_matching_weixin() {
+    let ask_payload = serde_json::json!({
+        "questions": [
+            {"question": "Title?", "options": [{"label": "A"}]},
+            {"question": "Language?", "options": [{"label": "zh"}]}
+        ]
+    });
+
+    let wx_recorder = Arc::new(MessageRecorder::new());
+    let wx_relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        wx_recorder.clone(),
+    );
+    let (wx_tx, wx_rx) = broadcast::channel(8);
+    wx_tx.send(AgentStreamEvent::Ask(ask_payload.clone())).unwrap();
+    drop(wx_tx);
+    wx_relay.run(wx_rx).await;
+    let wx_prompt = wx_recorder
+        .take_sends()
+        .into_iter()
+        .find_map(|m| m.text)
+        .expect("weixin should send multi-question prompt");
+
+    let lark_recorder = Arc::new(MessageRecorder::new());
+    let lark_relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        lark_recorder.clone(),
+    );
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Ask(ask_payload)).unwrap();
+    drop(tx);
+    lark_relay.run(rx).await;
+
+    let edits = lark_recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some(wx_prompt.as_str())),
+        "Lark multi-question ask prompt must match WeChat ({wx_prompt:?}), got edits={edits:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_flushes_pre_ask_text_before_sending_ask_prompt() {
+    let lark_recorder = Arc::new(MessageRecorder::new());
+    let lark_relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "chat".into(),
+            throttle_ms: 10_000, // large throttle so pre-ask text is only buffered until Ask
+            workspace: None,
+        },
+        lark_recorder.clone(),
+    );
+    let (tx, rx) = broadcast::channel(8);
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Preparing form fields...".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Ask(serde_json::json!({
+        "questions": [{
+            "question": "Pick a topic",
+            "options": [{"label": "AI"}]
+        }]
+    })))
+    .unwrap();
+    drop(tx);
+    lark_relay.run(rx).await;
+
+    let edits = lark_recorder.take_edits();
+    assert!(
+        edits
+            .iter()
+            .any(|m| m.text.as_deref() == Some("Preparing form fields...")),
+        "pre-ask text should be flushed into the placeholder, got edits={edits:?}"
+    );
+    let sends = lark_recorder.take_sends();
+    assert!(
+        sends.iter().any(|m| {
+            m.text
+                .as_deref()
+                .is_some_and(|s| s.contains("Pick a topic") && s.contains("AI"))
+        }),
+        "ask prompt should be sent as a separate message after flushing pre-ask text, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
 async fn relay_sends_thinking_then_final_message() {
     let (event_tx, _) = broadcast::channel::<AgentStreamEvent>(64);
     let recorder = Arc::new(MessageRecorder::new());
