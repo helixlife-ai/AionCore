@@ -1237,3 +1237,395 @@ async fn lark_reuses_thinking_placeholder_when_midturn_boundary_fires_before_tex
         "Thinking placeholder should be edited in place with the reply, got edits={edits:?}"
     );
 }
+
+#[tokio::test]
+async fn lark_delivers_queued_midturn_followup_turn_after_first_finish() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_secs(2));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Turn 1 starts and runs a tool call (exact Lark workstation scenario).
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-1".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        call_id: "c1".into(),
+        name: "Inspect MediationMR form schema".into(),
+        args: serde_json::Value::Null,
+        status: ToolCallStatus::Running,
+        description: None,
+        parent_call_id: None,
+        input: None,
+        output: None,
+    }))
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // User sends message 2 while Turn 1 is still running; backend queues it.
+    midturn_tx.send(Some("msg-2".into())).unwrap();
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Queued,
+    }))
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Turn 1 answers message 1 and finishes.
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "First turn reply: MediationMR needs 3 fields.".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Turn 2 opens for the queued message 2 and finishes.
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        call_id: "c2".into(),
+        name: "List recent tasks".into(),
+        args: serde_json::Value::Null,
+        status: ToolCallStatus::Running,
+        description: None,
+        parent_call_id: None,
+        input: None,
+        output: None,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Second turn reply: current workstation task status.".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Completed,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("relay should finish cleanly after Turn 2 Finish")
+        .unwrap();
+
+    let edits = recorder.take_edits();
+    assert!(
+        edits
+            .iter()
+            .any(|m| m.text.as_deref() == Some("First turn reply: MediationMR needs 3 fields.")),
+        "Turn 1 reply must be delivered into the first card, got edits={edits:?}"
+    );
+    assert!(
+        edits
+            .iter()
+            .any(|m| m.text.as_deref() == Some("Second turn reply: current workstation task status.")),
+        "Turn 2 reply must be delivered into the second card, got edits={edits:?}"
+    );
+    let sends = recorder.take_sends();
+    assert!(
+        sends.len() >= 2,
+        "Turn 2 must open a fresh card below Turn 1's card, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn weixin_delivers_queued_midturn_followup_turn_after_first_finish() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "wx_chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_secs(2));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    midturn_tx.send(Some("msg-2".into())).unwrap();
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Queued,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Reply 1".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Reply 2".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("weixin relay should finish after Turn 2 Finish")
+        .unwrap();
+
+    let texts: Vec<_> = recorder.take_sends().into_iter().filter_map(|m| m.text).collect();
+    assert_eq!(texts, vec!["Reply 1", "Reply 2"]);
+}
+
+#[tokio::test]
+async fn lark_delivers_multiple_queued_midturn_followup_turns() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_secs(2));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Two follow-up messages queued during Turn 1.
+    midturn_tx.send(Some("msg-2".into())).unwrap();
+    midturn_tx.send(Some("msg-3".into())).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Turn 1
+    tx.send(AgentStreamEvent::Text(TextEventData { content: "A1".into() }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Turn 2
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-2".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData { content: "A2".into() }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Turn 3
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "msg-3".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData { content: "A3".into() }))
+        .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        .await
+        .expect("relay should finish after Turn 3 Finish")
+        .unwrap();
+
+    let all_texts: Vec<_> = recorder
+        .take_edits()
+        .into_iter()
+        .chain(recorder.take_sends())
+        .filter_map(|m| m.text)
+        .collect();
+    assert!(all_texts.iter().any(|t| t == "A1"), "missing A1: {all_texts:?}");
+    assert!(all_texts.iter().any(|t| t == "A2"), "missing A2: {all_texts:?}");
+    assert!(all_texts.iter().any(|t| t == "A3"), "missing A3: {all_texts:?}");
+}
+
+#[tokio::test]
+async fn lark_exits_immediately_when_midturn_completed_before_orchestrator_notify() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    // Long timeout so this test fails if the relay wrongly waits for a follow-up turn.
+    .with_followup_timeout(std::time::Duration::from_secs(10));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Codex-style steer: Completed arrives on the stream BEFORE orchestrator sends msg_id.
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "codex-steer-1".into(),
+        phase: MessageLifecyclePhase::Completed,
+    }))
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    midturn_tx.send(Some("codex-steer-1".into())).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Steered reply".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        .await
+        .expect("relay must exit immediately on Finish when steered message already completed")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lark_exits_on_followup_timeout_if_no_second_turn_arrives() {
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_millis(50));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    midturn_tx.send(Some("orphan-msg".into())).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Only turn".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        .await
+        .expect("relay should exit after followup_timeout if no second turn starts")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn lark_exits_immediately_when_queued_midturn_is_cancelled_after_first_finish() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_secs(10));
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    midturn_tx.send(Some("cancelled-msg".into())).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Turn 1".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "cancelled-msg".into(),
+        phase: MessageLifecyclePhase::Cancelled,
+    }))
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        .await
+        .expect("relay should exit immediately once queued message is cancelled")
+        .unwrap();
+}
