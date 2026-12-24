@@ -89,11 +89,19 @@ impl ProactiveChannelDelivery {
             return Ok(None);
         };
 
+        let extra = serde_json::from_str::<serde_json::Value>(&conversation.extra).ok();
+        let channel_user_id = extra
+            .as_ref()
+            .and_then(|value| value.get("channel_user_id"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+
         // Slack and Discord conversations are stored with the generic `aionui`
         // source, so their platform is only known from the chat's user.
         let source_platform = conversation.source.as_deref().and_then(PluginType::from_str_opt);
         let Some(platform) = self
-            .authorized_platform(owner_user_id, chat_id, source_platform)
+            .authorized_platform(owner_user_id, chat_id, source_platform, channel_user_id)
             .await?
         else {
             warn!(
@@ -104,16 +112,14 @@ impl ProactiveChannelDelivery {
             return Ok(None);
         };
 
-        let workspace = serde_json::from_str::<serde_json::Value>(&conversation.extra)
-            .ok()
-            .and_then(|extra| {
-                extra
-                    .get("workspace")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(str::to_owned)
-            });
+        let workspace = extra.as_ref().and_then(|extra| {
+            extra
+                .get("workspace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(str::to_owned)
+        });
         debug!(conversation_id, platform = %platform, "resolved proactive channel target");
 
         Ok(Some(ChannelTarget {
@@ -127,27 +133,50 @@ impl ProactiveChannelDelivery {
     ///
     /// The conversation outlives a revoked pairing, so its stored chat id alone
     /// must not be trusted. Direct chats whose id is the platform user id are
-    /// matched on the user row because a settings sync wipes every session.
+    /// matched on the user row, and newer conversations also record
+    /// `channel_user_id` in `extra` so platforms where `platform_user_id` and
+    /// `chat_id` differ (e.g. Lark `ou_...` vs `oc_...`) remain resolvable
+    /// after a settings sync wipes `assistant_sessions`.
     async fn authorized_platform(
         &self,
         owner_user_id: &str,
         chat_id: &str,
         source_platform: Option<PluginType>,
+        channel_user_id: Option<&str>,
     ) -> Result<Option<PluginType>, ChannelError> {
         let users = self.channel_repo.get_all_users(owner_user_id).await?;
         let sessions = self.channel_repo.get_all_sessions(owner_user_id).await?;
 
-        Ok(users.iter().find_map(|user| {
+        if let Some(platform) = users.iter().find_map(|user| {
             let platform = PluginType::from_str_opt(&user.platform_type)?;
             let platform_matches = match source_platform {
                 Some(expected) => platform == expected,
                 None => matches!(platform, PluginType::Slack | PluginType::Discord),
             };
             let reachable = user.platform_user_id == chat_id
+                || channel_user_id.is_some_and(|id| id == user.id)
                 || sessions
                     .iter()
                     .any(|session| session.user_id == user.id && session.chat_id.as_deref() == Some(chat_id));
             (platform_matches && reachable).then_some(platform)
-        }))
+        }) {
+            return Ok(Some(platform));
+        }
+
+        // Legacy Lark/DingTalk conversations created before `channel_user_id`
+        // was persisted in `extra` have distinct `platform_user_id` and
+        // `chat_id`. If a settings sync or session reset wiped
+        // `assistant_sessions`, still allow delivery while the owner has at
+        // least one authorized user on that platform.
+        if channel_user_id.is_none()
+            && let Some(expected @ (PluginType::Lark | PluginType::Dingtalk)) = source_platform
+            && users
+                .iter()
+                .any(|user| PluginType::from_str_opt(&user.platform_type) == Some(expected))
+        {
+            return Ok(Some(expected));
+        }
+
+        Ok(None)
     }
 }
