@@ -878,3 +878,218 @@ async fn weixin_delivers_channel_send_media_before_tool_call() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn lark_seals_first_card_and_sends_new_card_on_midturn_boundary() {
+    use tokio::sync::Notify;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+    let boundary = Arc::new(Notify::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_turn_boundary(Arc::clone(&boundary));
+
+    let handle = tokio::spawn(relay.run(rx));
+
+    // Turn 1 streams text then enters a long tool call (still active).
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "First turn reply.".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::ToolCall(ToolCallEventData {
+        call_id: "c1".into(),
+        name: "Write".into(),
+        args: serde_json::Value::Null,
+        status: ToolCallStatus::Running,
+        description: None,
+        parent_call_id: None,
+        input: None,
+        output: None,
+    }))
+    .unwrap();
+
+    // Yield so the relay processes Turn 1 events before the mid-turn signal.
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // User sends a mid-turn follow-up message in Feishu.
+    boundary.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Agent answers the mid-turn message and finishes.
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Second turn reply.".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    handle.await.unwrap();
+
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("First turn reply.")),
+        "first card should be sealed with Turn 1 text, got edits={edits:?}"
+    );
+    assert!(
+        !edits.iter().any(|m| m
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("Second turn reply.") && t.contains("First turn reply."))),
+        "mid-turn reply must not be merged into the first card, got edits={edits:?}"
+    );
+
+    let sends = recorder.take_sends();
+    assert!(
+        sends.iter().any(|m| m.text.as_deref() == Some("Second turn reply.")),
+        "mid-turn reply must be sent as a new card below the user's message, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_seals_card_on_message_lifecycle_started() {
+    use aionui_ai_agent::protocol::events::{MessageLifecycleData, MessageLifecyclePhase};
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    );
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Part 1".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+        client_msg_id: "user-msg-2".into(),
+        phase: MessageLifecyclePhase::Started,
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Part 2".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("Part 1")),
+        "Part 1 should be flushed into the first card, got edits={edits:?}"
+    );
+    let sends = recorder.take_sends();
+    assert!(
+        sends.iter().any(|m| m.text.as_deref() == Some("Part 2")),
+        "Part 2 should be sent as a fresh card after MessageLifecycle::Started, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn lark_seals_card_on_segment_break() {
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    );
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Launching...".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::SegmentBreak).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Done!".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    relay.run(rx).await;
+
+    let edits = recorder.take_edits();
+    assert!(
+        edits.iter().any(|m| m.text.as_deref() == Some("Launching...")),
+        "first segment should be sealed on SegmentBreak, got edits={edits:?}"
+    );
+    let sends = recorder.take_sends();
+    assert!(
+        sends.iter().any(|m| m.text.as_deref() == Some("Done!")),
+        "second segment should be sent as a new card after SegmentBreak, got sends={sends:?}"
+    );
+}
+
+#[tokio::test]
+async fn weixin_flushes_buffered_text_on_midturn_boundary() {
+    use tokio::sync::Notify;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let recorder = Arc::new(MessageRecorder::new());
+    let boundary = Arc::new(Notify::new());
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Weixin,
+            plugin_id: "weixin".into(),
+            chat_id: "wx_chat".into(),
+            throttle_ms: 10,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_turn_boundary(Arc::clone(&boundary));
+
+    let handle = tokio::spawn(relay.run(rx));
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "First reply".into(),
+    }))
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    boundary.notify_one();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Second reply".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    handle.await.unwrap();
+
+    let texts: Vec<_> = recorder.take_sends().into_iter().filter_map(|m| m.text).collect();
+    assert_eq!(texts, vec!["First reply", "Second reply"]);
+}

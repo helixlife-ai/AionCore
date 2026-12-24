@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aionui_ai_agent::AgentStreamEvent;
+use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
 use async_trait::async_trait;
-use tokio::sync::broadcast;
+use tokio::sync::{Notify, broadcast};
 use tracing::{debug, error, info, warn};
 
 use crate::error::ChannelError;
@@ -70,11 +71,26 @@ pub trait ChannelSender: Send + Sync {
 pub struct ChannelStreamRelay {
     config: RelayConfig,
     sender: Arc<dyn ChannelSender>,
+    /// Optional signal fired when the user sends a mid-turn follow-up message
+    /// into the same active turn so editable platforms seal the card above the
+    /// user's message and start a new card below it.
+    turn_boundary: Option<Arc<Notify>>,
 }
 
 impl ChannelStreamRelay {
     pub fn new(config: RelayConfig, sender: Arc<dyn ChannelSender>) -> Self {
-        Self { config, sender }
+        Self {
+            config,
+            sender,
+            turn_boundary: None,
+        }
+    }
+
+    /// Attach a notification handle that fires whenever a mid-turn user
+    /// message is injected into this relay's active turn.
+    pub fn with_turn_boundary(mut self, notify: Arc<Notify>) -> Self {
+        self.turn_boundary = Some(notify);
+        self
     }
 
     /// Deliver a reply that is already complete, outside any live stream.
@@ -245,7 +261,41 @@ impl ChannelStreamRelay {
         let mut has_content = false;
 
         loop {
-            match rx.recv().await {
+            let next_event = tokio::select! {
+                biased;
+                _ = async {
+                    match self.turn_boundary.as_ref() {
+                        Some(notify) => notify.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if has_content && !text_buffer.trim().is_empty() {
+                        self.deliver_final(&text_buffer, None).await;
+                        text_buffer.clear();
+                        has_content = false;
+                    }
+                    continue;
+                }
+                ev = rx.recv() => ev,
+            };
+
+            match next_event {
+                Ok(AgentStreamEvent::SegmentBreak) => {
+                    if has_content && !text_buffer.trim().is_empty() {
+                        self.deliver_final(&text_buffer, None).await;
+                        text_buffer.clear();
+                        has_content = false;
+                    }
+                }
+                Ok(AgentStreamEvent::MessageLifecycle(data))
+                    if matches!(data.phase, MessageLifecyclePhase::Started) =>
+                {
+                    if has_content && !text_buffer.trim().is_empty() {
+                        self.deliver_final(&text_buffer, None).await;
+                        text_buffer.clear();
+                        has_content = false;
+                    }
+                }
                 Ok(AgentStreamEvent::Ask(payload)) => {
                     if let Some(prompt) = format_ask_prompt(&payload)
                         && let Err(e) = self
@@ -381,7 +431,50 @@ impl ChannelStreamRelay {
         let mut has_content = false;
 
         loop {
-            match rx.recv().await {
+            let next_event = tokio::select! {
+                biased;
+                _ = async {
+                    match self.turn_boundary.as_ref() {
+                        Some(notify) => notify.notified().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    self.seal_editable_segment(
+                        &mut text_buffer,
+                        &mut has_content,
+                        &mut active_msg_id,
+                        &mut last_edit,
+                        throttle,
+                    )
+                    .await;
+                    continue;
+                }
+                ev = rx.recv() => ev,
+            };
+
+            match next_event {
+                Ok(AgentStreamEvent::SegmentBreak) => {
+                    self.seal_editable_segment(
+                        &mut text_buffer,
+                        &mut has_content,
+                        &mut active_msg_id,
+                        &mut last_edit,
+                        throttle,
+                    )
+                    .await;
+                }
+                Ok(AgentStreamEvent::MessageLifecycle(data))
+                    if matches!(data.phase, MessageLifecyclePhase::Started) =>
+                {
+                    self.seal_editable_segment(
+                        &mut text_buffer,
+                        &mut has_content,
+                        &mut active_msg_id,
+                        &mut last_edit,
+                        throttle,
+                    )
+                    .await;
+                }
                 Ok(AgentStreamEvent::Ask(payload)) => {
                     if let Some(prompt) = format_ask_prompt(&payload) {
                         let prompt_msg = ChannelMessageService::build_streaming_message(&prompt);
@@ -620,12 +713,33 @@ impl ChannelStreamRelay {
         );
     }
 
+    /// Seal the current editable message so subsequent stream output opens a
+    /// fresh message below any mid-turn user message or segment boundary.
+    async fn seal_editable_segment(
+        &self,
+        text_buffer: &mut String,
+        has_content: &mut bool,
+        active_msg_id: &mut Option<String>,
+        last_edit: &mut Instant,
+        throttle: Duration,
+    ) {
+        if *has_content && !text_buffer.trim().is_empty() {
+            self.deliver_final(text_buffer, active_msg_id.take().as_deref()).await;
+            text_buffer.clear();
+            *has_content = false;
+        } else {
+            *active_msg_id = None;
+        }
+        *last_edit = Instant::now() - throttle;
+    }
+
     async fn send_final_edit(&self, text_buffer: &str, has_content: bool, msg_id: Option<&str>) {
         if !has_content {
             return;
         }
         // Edit the streaming placeholder into the final reply text (or send a
-        // fresh message if the placeholder was consumed by an Ask prompt), then
+        // fresh message if the placeholder was consumed by an Ask prompt or
+        // sealed at a turn boundary), then
         // send any `[AIONUI_CHANNEL_SEND]` media as follow-up messages.
         self.deliver_final(text_buffer, msg_id).await;
     }
