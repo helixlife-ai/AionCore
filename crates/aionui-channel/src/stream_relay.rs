@@ -715,6 +715,12 @@ impl ChannelStreamRelay {
 
     /// Seal the current editable message so subsequent stream output opens a
     /// fresh message below any mid-turn user message or segment boundary.
+    ///
+    /// When no assistant text has been accumulated yet (for example, the
+    /// initial `MessageLifecycle::Started` echo emitted at the start of a
+    /// turn, or a boundary arriving before any visible output), keep the
+    /// existing `active_msg_id` so the upcoming reply edits the `⏳ Thinking...`
+    /// placeholder in place instead of stranding it as an orphaned card.
     async fn seal_editable_segment(
         &self,
         text_buffer: &mut String,
@@ -727,10 +733,8 @@ impl ChannelStreamRelay {
             self.deliver_final(text_buffer, active_msg_id.take().as_deref()).await;
             text_buffer.clear();
             *has_content = false;
-        } else {
-            *active_msg_id = None;
+            *last_edit = Instant::now() - throttle;
         }
-        *last_edit = Instant::now() - throttle;
     }
 
     async fn send_final_edit(&self, text_buffer: &str, has_content: bool, msg_id: Option<&str>) {
