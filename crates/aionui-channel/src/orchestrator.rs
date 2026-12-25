@@ -10,6 +10,22 @@ use crate::session::SessionManager;
 use crate::stream_relay::{ChannelSender, ChannelStreamRelay, RelayConfig, throttle_ms_for_platform};
 use crate::types::{ActionBehavior, OutgoingMessageType, UnifiedIncomingMessage, UnifiedOutgoingMessage};
 
+/// Read-only handle reporting whether a conversation currently has a live
+/// interactive [`ChannelStreamRelay`] consuming its stream.
+///
+/// Used by out-of-band notifiers (such as CLI-initiated background continuation
+/// pushes) to avoid duplicating replies a live relay is already delivering.
+#[derive(Clone, Default)]
+pub struct ActiveChannelRelays {
+    active_relays: Arc<DashMap<String, mpsc::UnboundedSender<Option<String>>>>,
+}
+
+impl ActiveChannelRelays {
+    pub fn is_active(&self, conversation_id: &str) -> bool {
+        self.active_relays.contains_key(conversation_id)
+    }
+}
+
 /// Orchestrates the full channel message lifecycle.
 ///
 /// Consumes incoming IM messages from `message_rx` and tool confirmation
@@ -44,6 +60,14 @@ impl ChannelOrchestrator {
             session_manager,
             sender,
             active_relays: Arc::new(DashMap::new()),
+        }
+    }
+
+    /// Returns a shared read-only view of conversations with a currently active
+    /// interactive stream relay.
+    pub fn active_relays(&self) -> ActiveChannelRelays {
+        ActiveChannelRelays {
+            active_relays: Arc::clone(&self.active_relays),
         }
     }
 
@@ -257,8 +281,17 @@ async fn handle_dispatched(
         let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
         let conv_id = send_result.conversation_id.clone();
         active_relays.insert(conv_id.clone(), midturn_tx.clone());
+        let relays_on_detach = Arc::clone(active_relays);
+        let conv_id_on_detach = conv_id.clone();
+        let midturn_tx_on_detach = midturn_tx.clone();
         let relays = Arc::clone(active_relays);
-        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender)).with_midturn_receiver(midturn_rx);
+        let relay = ChannelStreamRelay::new(relay_config, Arc::clone(sender))
+            .with_midturn_receiver(midturn_rx)
+            .with_on_stream_detached(move || {
+                relays_on_detach.remove_if(&conv_id_on_detach, |_, current| {
+                    current.same_channel(&midturn_tx_on_detach)
+                });
+            });
         tokio::spawn(async move {
             relay.run(rx).await;
             relays.remove_if(&conv_id, |_, current| current.same_channel(&midturn_tx));

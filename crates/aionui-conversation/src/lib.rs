@@ -31,6 +31,7 @@ mod turn_continuation_policy;
 mod turn_orchestrator;
 mod turn_recovery_policy;
 
+pub use background_stream::OrphanTurnNotifier;
 pub use convert::row_to_response_with_extra;
 pub use error::ConversationError;
 pub use response_middleware::{MessageMiddleware, MiddlewareResult, strip_think_tags};

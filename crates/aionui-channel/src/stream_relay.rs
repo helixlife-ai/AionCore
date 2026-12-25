@@ -160,6 +160,12 @@ pub struct ChannelStreamRelay {
     /// Safety timeout when waiting between a finished turn and a queued
     /// mid-turn follow-up turn.
     followup_timeout: Duration,
+    /// Optional one-shot callback invoked the moment this relay commits to
+    /// exiting and will read no further stream events (before performing any
+    /// final outbound edit/send), so the orchestrator can clear its
+    /// `active_relays` slot without a race against an immediately following
+    /// background continuation turn.
+    on_stream_detached: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl ChannelStreamRelay {
@@ -170,6 +176,7 @@ impl ChannelStreamRelay {
             turn_boundary: None,
             midturn_rx: None,
             followup_timeout: DEFAULT_MIDTURN_FOLLOWUP_TIMEOUT,
+            on_stream_detached: None,
         }
     }
 
@@ -193,6 +200,19 @@ impl ChannelStreamRelay {
     pub fn with_followup_timeout(mut self, timeout: Duration) -> Self {
         self.followup_timeout = timeout;
         self
+    }
+
+    /// Attach a one-shot callback fired as soon as the relay commits to
+    /// leaving its receive loop (before final outbound edits/sends).
+    pub fn with_on_stream_detached(mut self, callback: impl FnOnce() + Send + Sync + 'static) -> Self {
+        self.on_stream_detached = Some(Box::new(callback));
+        self
+    }
+
+    fn notify_stream_detached(&mut self) {
+        if let Some(cb) = self.on_stream_detached.take() {
+            cb();
+        }
     }
 
     /// Deliver a reply that is already complete, outside any live stream.
@@ -411,6 +431,7 @@ impl ChannelStreamRelay {
                         None => std::future::pending().await,
                     }
                 } => {
+                    self.notify_stream_detached();
                     warn!(
                         plugin_id = %self.config.plugin_id,
                         chat_id = %self.config.chat_id,
@@ -444,6 +465,7 @@ impl ChannelStreamRelay {
                         }
                         MessageLifecyclePhase::Completed | MessageLifecyclePhase::Cancelled => {
                             if awaiting_followup && !tracker.has_pending() {
+                                self.notify_stream_detached();
                                 info!(
                                     plugin_id = %self.config.plugin_id,
                                     chat_id = %self.config.chat_id,
@@ -517,12 +539,16 @@ impl ChannelStreamRelay {
                         // WeChat has no edit: deliver the final reply (and any
                         // protocol media) as new sends.
                         let delivered_len = text_buffer.len();
+                        let stay_alive = tracker.on_turn_finished();
+                        if !stay_alive {
+                            self.notify_stream_detached();
+                        }
                         if has_content {
                             self.deliver_final(&text_buffer, None).await;
                             text_buffer.clear();
                             has_content = false;
                         }
-                        if tracker.on_turn_finished() {
+                        if stay_alive {
                             info!(
                                 plugin_id = %self.config.plugin_id,
                                 chat_id = %self.config.chat_id,
@@ -543,6 +569,7 @@ impl ChannelStreamRelay {
                         }
                     }
                     Some(StreamAction::Error(msg)) => {
+                        self.notify_stream_detached();
                         let error_msg = UnifiedOutgoingMessage {
                             message_type: OutgoingMessageType::Text,
                             text: Some(format!("\u{274c} {msg}")),
@@ -573,6 +600,7 @@ impl ChannelStreamRelay {
                     None => {}
                 },
                 Err(broadcast::error::RecvError::Closed) => {
+                    self.notify_stream_detached();
                     if has_content && !text_buffer.trim().is_empty() {
                         self.deliver_final(&text_buffer, None).await;
                     }
@@ -673,6 +701,7 @@ impl ChannelStreamRelay {
                         None => std::future::pending().await,
                     }
                 } => {
+                    self.notify_stream_detached();
                     warn!(
                         plugin_id = %self.config.plugin_id,
                         chat_id = %self.config.chat_id,
@@ -712,6 +741,7 @@ impl ChannelStreamRelay {
                         }
                         MessageLifecyclePhase::Completed | MessageLifecyclePhase::Cancelled => {
                             if awaiting_followup && !tracker.has_pending() {
+                                self.notify_stream_detached();
                                 info!(
                                     plugin_id = %self.config.plugin_id,
                                     chat_id = %self.config.chat_id,
@@ -899,6 +929,10 @@ impl ChannelStreamRelay {
                     }
                     Some(StreamAction::Finish) => {
                         let delivered_len = text_buffer.len();
+                        let stay_alive = tracker.on_turn_finished();
+                        if !stay_alive {
+                            self.notify_stream_detached();
+                        }
                         self.seal_editable_segment(
                             &mut text_buffer,
                             &mut has_content,
@@ -907,7 +941,7 @@ impl ChannelStreamRelay {
                             throttle,
                         )
                         .await;
-                        if tracker.on_turn_finished() {
+                        if stay_alive {
                             info!(
                                 plugin_id = %self.config.plugin_id,
                                 chat_id = %self.config.chat_id,
@@ -928,6 +962,7 @@ impl ChannelStreamRelay {
                         }
                     }
                     Some(StreamAction::Error(msg)) => {
+                        self.notify_stream_detached();
                         let error_msg = UnifiedOutgoingMessage {
                             message_type: OutgoingMessageType::Text,
                             text: Some(format!("\u{274c} {msg}")),
@@ -971,6 +1006,7 @@ impl ChannelStreamRelay {
                     None => {}
                 },
                 Err(broadcast::error::RecvError::Closed) => {
+                    self.notify_stream_detached();
                     warn!("channel stream relay: broadcast closed without terminal event");
                     self.send_final_edit(&text_buffer, has_content, active_msg_id.as_deref())
                         .await;
@@ -1027,7 +1063,7 @@ impl ChannelStreamRelay {
 
 /// Format an `AgentStreamEvent::Ask` payload into a plain-text prompt shared
 /// across all IM platforms (WeChat, Lark, Telegram, DingTalk, etc.).
-fn format_ask_prompt(payload: &serde_json::Value) -> Option<String> {
+pub(crate) fn format_ask_prompt(payload: &serde_json::Value) -> Option<String> {
     let questions = payload["questions"].as_array()?;
     let prompt = if questions.len() == 1 {
         let q = &questions[0];

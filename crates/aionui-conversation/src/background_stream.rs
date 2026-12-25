@@ -23,13 +23,14 @@
 //!   until the unprompted turn's own Finish. Full parity — segments,
 //!   persistence, `turn.completed` — because it IS the normal relay.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use aionui_ai_agent::protocol::events::MessageLifecyclePhase;
 use aionui_ai_agent::protocol::events::{AgentStreamEvent, WorkflowProgressData};
 use aionui_common::{ErrorChain, normalize_keys_to_snake_case};
 use aionui_db::IConversationRepository;
 use aionui_realtime::EventBroadcaster;
+use async_trait::async_trait;
 use serde_json::json;
 use tokio::sync::broadcast;
 use tracing::{info, warn};
@@ -60,6 +61,87 @@ const ORPHAN_TURN_IDLE_MS: u64 = 180_000;
 /// background continuation and lock the input box (#758's design intent).
 pub(crate) const PENDING_STARTED_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Outbound port for delivering results of CLI-initiated (orphan) turns — such
+/// as background bash/subagent completions that wake the CLI after the
+/// originating user turn finished — to external IM channels.
+///
+/// The conversation crate stays decoupled from `aionui-channel`; the app layer
+/// wires an implementation backed by `ProactiveChannelDelivery`.
+#[async_trait]
+pub trait OrphanTurnNotifier: Send + Sync {
+    /// Deliver an assistant reply or error produced by a pure CLI-initiated
+    /// turn (one not already serving a tracked mid-turn user message).
+    async fn notify_reply(&self, user_id: &str, conversation_id: &str, text: &str);
+
+    /// Deliver an interactive `Ask` prompt raised during a pure CLI-initiated
+    /// turn so channel users can answer without waiting for the turn to time out.
+    async fn notify_ask(&self, user_id: &str, conversation_id: &str, payload: &serde_json::Value) {
+        let _ = (user_id, conversation_id, payload);
+    }
+}
+
+/// Pure accumulator for visible assistant output emitted during one orphan turn.
+///
+/// Splits text into segments across tool calls / `SegmentBreak` (matching
+/// `StreamRelay`), keeps `WorkflowProgress` and `Plan` refreshes non-breaking,
+/// and strips `<think>` / `<thinking>` tags before joining segments.
+#[derive(Default)]
+struct OrphanTurnReplyCollector {
+    segments: Vec<String>,
+    current: String,
+    terminal_error: Option<String>,
+}
+
+impl OrphanTurnReplyCollector {
+    fn observe(&mut self, ev: &AgentStreamEvent) {
+        match ev {
+            AgentStreamEvent::Text(data) => {
+                self.current.push_str(&data.content);
+            }
+            AgentStreamEvent::ToolCall(_)
+            | AgentStreamEvent::AcpToolCall(_)
+            | AgentStreamEvent::ToolGroup(_)
+            | AgentStreamEvent::SegmentBreak
+            | AgentStreamEvent::Finish(_) => {
+                self.flush_segment();
+            }
+            AgentStreamEvent::Error(data) => {
+                self.flush_segment();
+                let msg = data.message.trim();
+                if !msg.is_empty() {
+                    self.terminal_error = Some(msg.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_segment(&mut self) {
+        if self.current.is_empty() {
+            return;
+        }
+        let raw = std::mem::take(&mut self.current);
+        let cleaned = crate::response_middleware::strip_think_tags(&raw);
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() {
+            self.segments.push(trimmed.to_owned());
+        }
+    }
+
+    fn take_reply_text(&mut self) -> Option<String> {
+        self.flush_segment();
+        if self.segments.is_empty() {
+            return None;
+        }
+        let joined = std::mem::take(&mut self.segments).join("\n\n");
+        (!joined.is_empty()).then_some(joined)
+    }
+
+    fn take_terminal_error(&mut self) -> Option<String> {
+        self.terminal_error.take()
+    }
+}
+
 pub(crate) struct BackgroundStreamWatcher {
     pub conversation_id: String,
     pub user_id: String,
@@ -74,6 +156,9 @@ pub(crate) struct BackgroundStreamWatcher {
     /// Expiry for a pending `MessageLifecycle{Started}` (see
     /// [`PENDING_STARTED_TTL`]); injectable so tests can use a short bound.
     pub pending_started_ttl: std::time::Duration,
+    /// Optional late-injected notifier for pushing pure CLI-initiated orphan
+    /// turn replies to external IM channels.
+    pub orphan_turn_notifier: Arc<RwLock<Option<Arc<dyn OrphanTurnNotifier>>>>,
 }
 
 impl BackgroundStreamWatcher {
@@ -381,6 +466,10 @@ impl BackgroundStreamWatcher {
         ));
     }
 
+    fn orphan_turn_notifier(&self) -> Option<Arc<dyn OrphanTurnNotifier>> {
+        self.orphan_turn_notifier.read().ok().and_then(|guard| guard.clone())
+    }
+
     /// Run a CLI-initiated turn through a REGULAR relay so it gets everything a
     /// user turn gets: WS forwarding, text segments, persistence, and the
     /// `turn.completed` bookkeeping (the relay's default `complete_turn`).
@@ -392,6 +481,7 @@ impl BackgroundStreamWatcher {
     ) {
         let msg_id = ConversationService::mint_msg_id();
         let turn_id = ConversationService::mint_turn_id();
+        let notify_channel = serving_client_msg_id.is_none();
         // Claim ONLY when this agent-started turn serves a user message (claude
         // opens a follow-up turn for a mid-turn message it could not fold into the
         // running one — design spec §6甲.2). A pure background continuation (a
@@ -424,6 +514,15 @@ impl BackgroundStreamWatcher {
 
         let (feed_tx, feed_rx) = broadcast::channel::<AgentStreamEvent>(256);
         let mut relay_task = tokio::spawn(relay.consume(feed_rx));
+        let mut collector = OrphanTurnReplyCollector::default();
+        collector.observe(&first);
+        if notify_channel
+            && !self.runtime_state.is_deleting(&self.conversation_id)
+            && let AgentStreamEvent::Ask(payload) = &first
+            && let Some(notifier) = self.orphan_turn_notifier()
+        {
+            notifier.notify_ask(&self.user_id, &self.conversation_id, payload).await;
+        }
         let _ = feed_tx.send(first);
 
         let idle = std::time::Duration::from_millis(ORPHAN_TURN_IDLE_MS);
@@ -448,6 +547,21 @@ impl BackgroundStreamWatcher {
                             );
                             drop(feed_tx);
                             break relay_task.await;
+                        }
+                        collector.observe(&ev);
+                        if notify_channel
+                            && !self.runtime_state.is_deleting(&self.conversation_id)
+                            && let AgentStreamEvent::Ask(payload) = &ev
+                            && let Some(notifier) = self.orphan_turn_notifier()
+                        {
+                            if let Some(pre_ask) = collector.take_reply_text() {
+                                notifier
+                                    .notify_reply(&self.user_id, &self.conversation_id, &pre_ask)
+                                    .await;
+                            }
+                            notifier
+                                .notify_ask(&self.user_id, &self.conversation_id, payload)
+                                .await;
                         }
                         let _ = feed_tx.send(ev);
                     }
@@ -477,6 +591,21 @@ impl BackgroundStreamWatcher {
                 error = %e,
                 "background stream: orphan relay task failed"
             ),
+        }
+        if notify_channel
+            && !self.runtime_state.is_deleting(&self.conversation_id)
+            && let Some(notifier) = self.orphan_turn_notifier()
+        {
+            if let Some(reply) = collector.take_reply_text() {
+                notifier
+                    .notify_reply(&self.user_id, &self.conversation_id, &reply)
+                    .await;
+            }
+            if let Some(err_msg) = collector.take_terminal_error() {
+                notifier
+                    .notify_reply(&self.user_id, &self.conversation_id, &format!("\u{274c} {err_msg}"))
+                    .await;
+            }
         }
     }
 }
@@ -572,6 +701,7 @@ mod tests {
             runtime_state: Arc::clone(&runtime_state),
             title_only,
             pending_started_ttl,
+            orphan_turn_notifier: Arc::new(RwLock::new(None)),
         };
         let handle = tokio::spawn(watcher.run(tx.subscribe()));
         Rig {
@@ -1277,5 +1407,260 @@ mod tests {
         }
         let msg = forwarded.expect("an out-of-turn acp_mode_info must be forwarded to the frontend");
         assert_eq!(msg.data["data"]["current_mode_id"], "plan");
+    }
+
+    #[derive(Default)]
+    struct RecordingOrphanNotifier {
+        replies: std::sync::Mutex<Vec<(String, String, String)>>,
+        asks: std::sync::Mutex<Vec<(String, String, serde_json::Value)>>,
+    }
+
+    #[async_trait]
+    impl OrphanTurnNotifier for RecordingOrphanNotifier {
+        async fn notify_reply(&self, user_id: &str, conversation_id: &str, text: &str) {
+            self.replies
+                .lock()
+                .unwrap()
+                .push((user_id.to_owned(), conversation_id.to_owned(), text.to_owned()));
+        }
+
+        async fn notify_ask(&self, user_id: &str, conversation_id: &str, payload: &serde_json::Value) {
+            self.asks
+                .lock()
+                .unwrap()
+                .push((user_id.to_owned(), conversation_id.to_owned(), payload.clone()));
+        }
+    }
+
+    async fn rig_with_notifier(notifier: Arc<RecordingOrphanNotifier>) -> Rig {
+        let db = init_database_memory().await.unwrap();
+        let user_repo = SqliteUserRepository::new(db.pool().clone());
+        let user = user_repo.create_user("user-1", "hash").await.unwrap();
+        let repo = Arc::new(SqliteConversationRepository::new(db.pool().clone()));
+        repo.create(&ConversationRow {
+            id: "conv-1".into(),
+            user_id: user.id.clone(),
+            name: "test".into(),
+            r#type: "claude".into(),
+            extra: "{}".into(),
+            model: None,
+            status: Some("running".into()),
+            source: Some("lark".into()),
+            channel_chat_id: Some("oc_913b9".into()),
+            pinned: false,
+            pinned_at: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+            project_id: None,
+            folder_id: None,
+            name_source: None,
+        })
+        .await
+        .unwrap();
+        let bus = Arc::new(aionui_realtime::BroadcastEventBus::new(64));
+        let runtime_state = Arc::new(ConversationRuntimeStateService::default());
+        let (tx, _) = broadcast::channel(64);
+        let watcher = BackgroundStreamWatcher {
+            conversation_id: "conv-1".into(),
+            user_id: user.id.clone(),
+            repo: repo.clone(),
+            broadcaster: bus.clone(),
+            persistence: RuntimePersistenceCoordinator::new(Arc::clone(&runtime_state)),
+            runtime_state: Arc::clone(&runtime_state),
+            title_only: false,
+            pending_started_ttl: PENDING_STARTED_TTL,
+            orphan_turn_notifier: Arc::new(RwLock::new(Some(notifier as Arc<dyn OrphanTurnNotifier>))),
+        };
+        let handle = tokio::spawn(watcher.run(tx.subscribe()));
+        Rig {
+            user_id: user.id,
+            repo,
+            bus,
+            runtime_state,
+            tx,
+            _watcher: handle,
+        }
+    }
+
+    async fn wait_for_replies(notifier: &RecordingOrphanNotifier, expected: usize) -> Vec<(String, String, String)> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if notifier.replies.lock().unwrap().len() >= expected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        std::mem::take(&mut *notifier.replies.lock().unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pure_cli_initiated_orphan_turn_notifies_channel_with_joined_segments() {
+        let notifier = Arc::new(RecordingOrphanNotifier::default());
+        let rig = rig_with_notifier(Arc::clone(&notifier)).await;
+
+        rig.tx
+            .send(AgentStreamEvent::Thinking(
+                aionui_ai_agent::protocol::events::ThinkingEventData {
+                    content: "precheck done, creating workstation task".into(),
+                    subject: None,
+                    duration: None,
+                    status: None,
+                },
+            ))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "<think>private</think>预检已通过，开始创建任务。".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                call_id: "create-1".into(),
+                name: "Create TwoSampleMR workstation task".into(),
+                args: serde_json::json!({}),
+                status: ToolCallStatus::Completed,
+                input: None,
+                output: None,
+                description: None,
+                parent_call_id: None,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "双向孟德尔任务已创建成功。".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        let replies = wait_for_replies(&notifier, 1).await;
+        assert_eq!(replies.len(), 1, "expected 1 orphan-turn notification: {replies:?}");
+        assert_eq!(replies[0].0, rig.user_id);
+        assert_eq!(replies[0].1, "conv-1");
+        assert_eq!(replies[0].2, "预检已通过，开始创建任务。\n\n双向孟德尔任务已创建成功。");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn midturn_user_followup_orphan_turn_does_not_trigger_proactive_notifier() {
+        let notifier = Arc::new(RecordingOrphanNotifier::default());
+        let rig = rig_with_notifier(Arc::clone(&notifier)).await;
+
+        // A queued mid-turn user message emits `Started` before its turn opens;
+        // `ChannelStreamRelay` stays alive for it, so `OrphanTurnNotifier` must
+        // stay silent to avoid duplicate IM replies.
+        rig.tx
+            .send(AgentStreamEvent::MessageLifecycle(MessageLifecycleData {
+                client_msg_id: "midturn-msg-1".into(),
+                phase: MessageLifecyclePhase::Started,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "Answering queued mid-turn follow-up".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        // Wait until the orphan turn is persisted to SQLite, then confirm the
+        // notifier received nothing.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !rows_of_type(&rig, "text").await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            notifier.replies.lock().unwrap().is_empty(),
+            "mid-turn follow-up must not be pushed via OrphanTurnNotifier"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_orphan_turn_without_text_or_error_does_not_notify() {
+        let notifier = Arc::new(RecordingOrphanNotifier::default());
+        let rig = rig_with_notifier(Arc::clone(&notifier)).await;
+
+        rig.tx
+            .send(AgentStreamEvent::ToolCall(ToolCallEventData {
+                call_id: "silent-1".into(),
+                name: "noop".into(),
+                args: serde_json::json!({}),
+                status: ToolCallStatus::Completed,
+                input: None,
+                output: None,
+                description: None,
+                parent_call_id: None,
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !rows_of_type(&rig, "tool_call").await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(notifier.replies.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphan_turn_error_notifies_channel_with_error_notice() {
+        let notifier = Arc::new(RecordingOrphanNotifier::default());
+        let rig = rig_with_notifier(Arc::clone(&notifier)).await;
+
+        rig.tx
+            .send(AgentStreamEvent::Error(
+                aionui_ai_agent::protocol::events::ErrorEventData::legacy("workstation API timeout", None),
+            ))
+            .unwrap();
+
+        let replies = wait_for_replies(&notifier, 1).await;
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].2, "\u{274c} workstation API timeout");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphan_turn_ask_flushes_pre_ask_text_and_notifies_ask_without_duplicating_on_finish() {
+        let notifier = Arc::new(RecordingOrphanNotifier::default());
+        let rig = rig_with_notifier(Arc::clone(&notifier)).await;
+
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "预检已完成，需要确认参数。".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Ask(serde_json::json!({
+                "questions": [{
+                    "question": "是否开启自动轮询？",
+                    "options": [{"label": "开启"}, {"label": "暂不"}]
+                }]
+            })))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Text(TextEventData {
+                content: "已创建任务并开启轮询。".into(),
+            }))
+            .unwrap();
+        rig.tx
+            .send(AgentStreamEvent::Finish(FinishEventData::default()))
+            .unwrap();
+
+        let replies = wait_for_replies(&notifier, 2).await;
+        assert_eq!(replies.len(), 2, "expected pre-ask and post-ask replies: {replies:?}");
+        assert_eq!(replies[0].2, "预检已完成，需要确认参数。");
+        assert_eq!(replies[1].2, "已创建任务并开启轮询。");
+        let asks = notifier.asks.lock().unwrap();
+        assert_eq!(asks.len(), 1);
+        assert_eq!(asks[0].2["questions"][0]["question"], "是否开启自动轮询？");
     }
 }

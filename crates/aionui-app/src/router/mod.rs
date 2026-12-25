@@ -1,6 +1,7 @@
 //! HTTP router assembly for the application.
 
 mod antigravity_hook;
+mod background_channel_notifier;
 mod clipboard_writer;
 mod cron_channel_notifier;
 mod fs_monitor;
