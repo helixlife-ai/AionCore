@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.5](https://github.com/helixlife-ai/AionCore/compare/v0.2.4...v0.2.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **channel:** push CLI-initiated background turns to bound IM chats ([#15](https://github.com/helixlife-ai/AionCore/issues/15)) ([6ad79d2](https://github.com/helixlife-ai/AionCore/commit/6ad79d29d4532ccfb86e2259d392845aca5c8ed2))
+
 ## [0.2.4](https://github.com/helixlife-ai/AionCore/compare/v0.2.3...v0.2.4) (2026-12-22)
 
 
