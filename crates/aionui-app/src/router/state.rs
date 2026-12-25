@@ -55,6 +55,7 @@ use aionui_team::{
 };
 
 use crate::config::{IdentityMode, derive_encryption_key};
+use crate::router::background_channel_notifier::BackgroundChannelNotifier;
 use crate::router::cron_channel_notifier::CronChannelNotifier;
 use crate::router::team_capability_resolver::TeamCapabilityResolver;
 use crate::router::team_conversation_adapters::TeamConversationAdapters;
@@ -277,6 +278,16 @@ pub async fn build_module_states(
             channel_state.repo.clone(),
             channel_state.manager.clone(),
         ))));
+    services
+        .conversation_service
+        .with_orphan_turn_notifier(Arc::new(BackgroundChannelNotifier::new(
+            ProactiveChannelDelivery::new(
+                services.conversation_service.conversation_repo().clone(),
+                channel_state.repo.clone(),
+                channel_state.manager.clone(),
+            ),
+            channel_components.orchestrator.active_relays(),
+        )));
     tracing::info!(elapsed_ms = boot.elapsed().as_millis(), "startup: channel state built");
 
     let backend_binary_path = services.backend_binary_path();

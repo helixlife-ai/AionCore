@@ -7,7 +7,10 @@ use aionui_db::{IChannelRepository, IConversationRepository};
 use tracing::{debug, info, warn};
 
 use crate::error::ChannelError;
-use crate::stream_relay::{ChannelSender, ChannelStreamRelay, RelayConfig, throttle_ms_for_platform};
+use crate::message_service::ChannelMessageService;
+use crate::stream_relay::{
+    ChannelSender, ChannelStreamRelay, RelayConfig, format_ask_prompt, throttle_ms_for_platform,
+};
 use crate::types::PluginType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +71,38 @@ impl ProactiveChannelDelivery {
             platform = %target.platform,
             text_len = text.len(),
             "proactive channel reply dispatched"
+        );
+        Ok(true)
+    }
+
+    /// Send an interactive `Ask` prompt outside any live channel stream relay
+    /// (for example, when a CLI-initiated background continuation pauses to
+    /// ask the user a question).
+    pub async fn deliver_ask(
+        &self,
+        owner_user_id: &str,
+        conversation_id: &str,
+        payload: &serde_json::Value,
+    ) -> Result<bool, ChannelError> {
+        let Some(prompt) = format_ask_prompt(payload) else {
+            return Ok(false);
+        };
+        let Some(target) = self.resolve_target(owner_user_id, conversation_id).await? else {
+            return Ok(false);
+        };
+
+        let msg = ChannelMessageService::build_streaming_message(&prompt);
+        if let Err(e) = self
+            .sender
+            .send_message(owner_user_id, &target.platform.to_string(), &target.chat_id, msg)
+            .await
+        {
+            warn!(error = %e, conversation_id, "failed to send proactive ask prompt");
+        }
+        info!(
+            conversation_id,
+            platform = %target.platform,
+            "proactive channel ask prompt dispatched"
         );
         Ok(true)
     }

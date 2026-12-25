@@ -1629,3 +1629,71 @@ async fn lark_exits_immediately_when_queued_midturn_is_cancelled_after_first_fin
         .expect("relay should exit immediately once queued message is cancelled")
         .unwrap();
 }
+
+#[tokio::test]
+async fn on_stream_detached_fires_only_on_terminal_finish_not_queued_followup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::mpsc;
+
+    let (tx, rx) = broadcast::channel::<AgentStreamEvent>(32);
+    let (midturn_tx, midturn_rx) = mpsc::unbounded_channel();
+    let recorder = Arc::new(MessageRecorder::new());
+    let detached_calls = Arc::new(AtomicUsize::new(0));
+    let detached_counter = Arc::clone(&detached_calls);
+
+    let relay = ChannelStreamRelay::new(
+        RelayConfig {
+            owner_user_id: "owner".into(),
+            platform: PluginType::Lark,
+            plugin_id: "lark".into(),
+            chat_id: "oc_chat".into(),
+            throttle_ms: 10_000,
+            workspace: None,
+        },
+        recorder.clone(),
+    )
+    .with_midturn_receiver(midturn_rx)
+    .with_followup_timeout(std::time::Duration::from_secs(5))
+    .with_on_stream_detached(move || {
+        detached_counter.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let handle = tokio::spawn(relay.run(rx));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    // Queue a mid-turn follow-up so Turn 1's Finish keeps the relay alive.
+    midturn_tx.send(Some("midturn-1".into())).unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Turn 1".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        detached_calls.load(Ordering::SeqCst),
+        0,
+        "relay staying alive for queued follow-up must not detach yet"
+    );
+
+    // Now the follow-up turn starts and finishes: relay must detach once.
+    tx.send(AgentStreamEvent::MessageLifecycle(
+        aionui_ai_agent::protocol::events::MessageLifecycleData {
+            client_msg_id: "midturn-1".into(),
+            phase: aionui_ai_agent::protocol::events::MessageLifecyclePhase::Started,
+        },
+    ))
+    .unwrap();
+    tx.send(AgentStreamEvent::Text(TextEventData {
+        content: "Turn 2".into(),
+    }))
+    .unwrap();
+    tx.send(AgentStreamEvent::Finish(FinishEventData { session_id: None }))
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), handle)
+        .await
+        .expect("relay should exit after follow-up Finish")
+        .unwrap();
+    assert_eq!(detached_calls.load(Ordering::SeqCst), 1);
+}

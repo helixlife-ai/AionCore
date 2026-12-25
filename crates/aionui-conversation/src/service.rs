@@ -349,6 +349,9 @@ pub struct ConversationService {
     /// relay to deliver them.
     background_watchers:
         Arc<std::sync::Mutex<std::collections::HashMap<String, crate::background_stream::BackgroundWatcherHandle>>>,
+    /// Optional late-injected notifier that forwards pure CLI-initiated orphan
+    /// turns (e.g. background bash completions) to bound IM channels.
+    orphan_turn_notifier: Arc<RwLock<Option<Arc<dyn crate::background_stream::OrphanTurnNotifier>>>>,
 
     // Repos for conversation, acp_session and agent_metadata access.
     conversation_repo: Arc<dyn IConversationRepository>,
@@ -426,6 +429,7 @@ impl ConversationService {
             runtime_base_url: None,
             runtime_token_service: None,
             background_watchers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            orphan_turn_notifier: Arc::new(RwLock::new(None)),
 
             conversation_repo,
             agent_metadata_repo,
@@ -467,6 +471,15 @@ impl ConversationService {
     pub fn with_project_service(&self, project_service: Arc<ProjectService>) {
         if let Ok(mut guard) = self.project_service.write() {
             *guard = Some(project_service);
+        }
+    }
+
+    /// Inject a notifier for pure CLI-initiated (orphan) turns so background
+    /// task completions on channel-bound conversations can be pushed to the
+    /// external chat (Lark, WeChat, Telegram, DingTalk, etc.).
+    pub fn with_orphan_turn_notifier(&self, notifier: Arc<dyn crate::background_stream::OrphanTurnNotifier>) {
+        if let Ok(mut guard) = self.orphan_turn_notifier.write() {
+            *guard = Some(notifier);
         }
     }
 
@@ -716,6 +729,7 @@ impl ConversationService {
             runtime_state: Arc::clone(&self.runtime_state),
             title_only,
             pending_started_ttl: crate::background_stream::PENDING_STARTED_TTL,
+            orphan_turn_notifier: Arc::clone(&self.orphan_turn_notifier),
         };
         let rx = agent.subscribe();
         let join = tokio::spawn(watcher.run(rx));
